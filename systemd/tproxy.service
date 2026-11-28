@@ -1,0 +1,16 @@
+[Unit]
+Description=Transparent proxy capture
+After=network-online.target tproxy-core.service
+BindsTo=tproxy-core.service
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/python3 -B /usr/local/lib/transparent-proxy/core/worker.py run
+ExecStopPost=/usr/bin/python3 -B /usr/local/lib/transparent-proxy/core/worker.py cleanup
+TimeoutStartSec=45
+TimeoutStopSec=45
+Restart=no
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

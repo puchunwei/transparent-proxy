@@ -1,0 +1,10 @@
+[Unit]
+Description=Transparent proxy backend
+After=network-online.target
+PartOf=tproxy.service
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 -B /usr/local/lib/transparent-proxy/core/worker.py backend
+Restart=no
+UMask=0077

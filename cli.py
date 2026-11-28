@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Offline rendering and boot-scoped Linux proxy trials."""
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+from core.config import direct_source, minimal_device, validate_v2
+
+DEFAULT_DEVICE = Path("etc/transparent-proxy/device.json")
+
+
+class SafeParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ValueError("Invalid arguments")
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def render(device, source_path=None):
+    from platforms.linux import controller, render_nft
+    version = device.get("schema_version", 1)
+    if type(version) is not int or version not in (1, 2):
+        raise ValueError("Unsupported device version")
+    if version == 2:
+        device = validate_v2(device)
+    if version == 2 and device["backend"] == "direct":
+        if source_path is not None:
+            raise ValueError("Direct backend generates its source")
+        source = direct_source()
+    else:
+        source = json.loads(Path(source_path or device["source_config"]).read_bytes())
+    backend = controller.render_config(source, device)
+    nft = render_nft.render(device)
+    if version == 2:
+        nft = render_nft.render_capture(device) + "\n" + nft
+    return {"backend": backend, "nft": nft}
+
+
+def parser():
+    common = SafeParser(add_help=False)
+    common.add_argument("--config", type=Path, default=argparse.SUPPRESS)
+    common.add_argument("--prefix", type=Path, default=argparse.SUPPRESS)
+    result = SafeParser(prog="tproxy", parents=[common])
+    commands = result.add_subparsers(dest="action", required=True)
+    for name in ("doctor", "init", "render", "up", "commit", "off", "uninstall"):
+        command = commands.add_parser(name, parents=[common])
+        if name == "doctor":
+            command.add_argument("--dependencies-only", action="store_true")
+        elif name == "init":
+            command.add_argument("--backend", choices=("direct",), default="direct")
+            command.add_argument("--gate", action="store_true", help="Initialize host gate settings for this prefix")
+        elif name == "render":
+            command.add_argument("--source", type=Path)
+            command.add_argument("--format", choices=("both", "backend", "nft"), default="both")
+            command.add_argument("--diff", type=Path, metavar="RENDERED_FILE")
+        elif name == "up":
+            command.add_argument("--trial", default="10m")
+        elif name == "uninstall":
+            command.add_argument("--purge", action="store_true")
+            command.add_argument("--dry-run", action="store_true")
+    return result
+
+
+def operate(action, path, seconds=None):
+    from core.worker import operate as run
+    return run(action, path, seconds)
+
+
+def duration(value):
+    match = re.fullmatch(r"([0-9]{1,3})([sm])", value)
+    if not match:
+        raise ValueError("Use seconds or minutes")
+    seconds = int(match[1]) * (60 if match[2] == "m" else 1)
+    if not 60 <= seconds <= 600:
+        raise ValueError("Trial must be one to ten minutes")
+    return seconds
+
+
+def main(argv=None):
+    try:
+        args = parser().parse_args(argv)
+    except ValueError:
+        print("Invalid tproxy arguments. See tproxy --help.", file=sys.stderr)
+        return 2
+    try:
+        prefix = getattr(args, "prefix", Path("/"))
+        if not prefix.is_absolute() or ".." in prefix.parts or prefix.resolve() != prefix:
+            raise ValueError("Invalid prefix")
+        path = getattr(args, "config", prefix / DEFAULT_DEVICE)
+        if args.action == "init":
+            if path.is_symlink() or path.parent.resolve() != path.parent.absolute():
+                raise ValueError("Unsafe config path")
+            content = (canonical(minimal_device()) + "\n").encode("utf-8")
+            if args.gate and path != prefix / DEFAULT_DEVICE:
+                raise ValueError("Gate initialization requires the prefix device configuration")
+            if path == prefix / DEFAULT_DEVICE and (args.gate or (prefix / "var/lib/transparent-proxy/install-manifest.json").exists()):
+                from core.installation import register_config
+                register_config(prefix, str(DEFAULT_DEVICE), create=content, gate=args.gate)
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(content)
+            info = {"created": str(path)}
+        elif args.action == "render":
+            data = render(json.loads(path.read_bytes()), args.source)
+            content = (data["nft"] if args.format == "nft" else
+                       canonical(data["backend"] if args.format == "backend" else data))
+            if args.diff is None:
+                sys.stdout.write(content)
+                return 0
+            expected = hashlib.sha256(args.diff.read_bytes()).hexdigest()
+            actual = hashlib.sha256(content.encode()).hexdigest()
+            print(canonical({"identical": actual == expected, "reference_sha256": expected, "rendered_sha256": actual}))
+            return int(actual != expected)
+        elif args.action == "doctor":
+            # An alternate prefix inventories the staging tree without probing live services.
+            info = {"platform": sys.platform, "mode": "offline"}
+            if not args.dependencies_only:
+                info["configured"] = path.is_file()
+                if info["configured"]:
+                    render(json.loads(path.read_bytes()))
+            if prefix == Path("/"):
+                info["dependencies"] = {name: bool(shutil.which(name, path="/usr/local/bin:/usr/bin:/usr/sbin:/bin:/sbin"))
+                                        for name in ("systemctl", "systemd-run", "ip", "nft", "ss", "xray")}
+            info["ok"] = sys.platform == "linux" and all(info.get("dependencies", {}).values())
+            print(canonical(info))
+            return int(not info["ok"])
+        elif args.action == "uninstall":
+            from core.installation import uninstall
+            info = uninstall(prefix=prefix, purge=args.purge, dry_run=args.dry_run)
+        else:
+            if prefix != Path("/") or path != Path("/") / DEFAULT_DEVICE:
+                raise ValueError("Live commands require the installed configuration")
+            seconds = duration(args.trial) if args.action == "up" else None
+            if seconds is not None:
+                print(f"Recovery: tproxy off. Automatic rollback in {seconds}s unless committed from a verified connection.",
+                      file=sys.stderr, flush=True)
+            info = operate(args.action, path, seconds)
+        print(canonical(info))
+        return 0
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, IndexError, AttributeError, RecursionError):
+        # Source configurations and subprocess diagnostics can contain authentication material.
+        print(f"tproxy {args.action}: rejected; verify configuration, ownership and prerequisites", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

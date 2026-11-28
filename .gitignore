@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+.test-artifacts/
+runtime.json
+config.json
+installation.json
+PLAN.internal.md
+device.json
+client.json
+golden.live.json
+.local-history/
+/reviews/
+/examples/*
+!/examples/device.v2.*.json
+/policies/*
+!/policies/policy.example.json

@@ -1,0 +1,233 @@
+import contextlib
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import cli
+from core import state, worker
+
+
+class OperatorTransactions(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.ops = Mock()
+        self.ops.capture.return_value = "c" * 32
+        self.clock = Mock(return_value=100.0)
+        self.trial = state.Trial(Path(self.temp.name), self.ops, "synthetic-boot", self.clock)
+        self.device = {"schema_version": 2, "backend": "direct"}
+
+    def test_arm_before_start_then_commit_invalidates_queued_expiry(self):
+        record = self.trial.start(self.device, 600)
+        self.assertEqual([c[0] for c in self.ops.method_calls], ["preflight", "arm", "start", "capture"])
+        self.ops.arm.assert_called_once_with(record["id"], 600)
+        self.assertEqual(record["deadline"], 700)
+        self.trial.commit()
+        self.trial.expire(record["id"])
+        self.ops.stop.assert_not_called()
+        self.trial.off()
+        self.ops.stop.assert_called_once()
+        self.assertIsNone(self.trial.read())
+
+    def test_expired_trial_and_changed_capture_cannot_commit(self):
+        record = self.trial.start(self.device, 60)
+        self.ops.capture.return_value = "b" * 32
+        with self.assertRaises(state.Error):
+            self.trial.commit()
+        self.ops.capture.return_value = record["capture"]
+        self.clock.return_value = 160.0
+        with self.assertRaises(state.Error):
+            self.trial.commit()
+        self.trial.expire(record["id"])
+        self.ops.stop.assert_called_once()
+
+    def test_failed_timer_never_starts_services(self):
+        def arm(*args):
+            self.assertEqual(self.trial.read()["phase"], "arming")
+            raise OSError()
+        self.ops.arm.side_effect = arm
+        with self.assertRaises(OSError):
+            self.trial.start(self.device, 600)
+        self.ops.start.assert_not_called()
+        self.ops.stop.assert_not_called()
+
+    def test_uncertain_start_and_failed_cleanup_remain_recoverable(self):
+        self.ops.start.side_effect = TimeoutError()
+        self.ops.stop.side_effect = OSError()
+        with self.assertRaises(OSError):
+            self.trial.start(self.device, 600)
+        self.assertIsNotNone(self.trial.read())
+        self.ops.stop.side_effect = None
+        self.trial.off()
+        self.assertIsNone(self.trial.read())
+
+    def test_no_authority_for_foreign_or_missing_transaction(self):
+        self.trial.off()
+        record = self.trial.start(self.device, 600)
+        self.trial.expire("a" * 32)
+        with self.assertRaises(state.Error):
+            self.trial.start(self.device, 600)
+        self.trial.boot = "another-boot"
+        self.trial.expire(record["id"])
+        self.ops.stop.assert_not_called()
+
+    def test_off_after_reboot_verifies_resources_are_gone(self):
+        self.trial.start(self.device, 600)
+        self.trial.boot = "replacement-boot"
+        self.ops.abandoned.return_value = False
+        with self.assertRaises(state.Error):
+            self.trial.off()
+        self.ops.abandoned.return_value = True
+        self.assertTrue(self.trial.off())
+        self.ops.stop.assert_not_called()
+        self.assertIsNone(self.trial.read())
+
+    def test_malformed_authorization_does_not_run_commands(self):
+        record = self.trial.start(self.device, 600)
+        self.ops.reset_mock()
+        for field, value in (("deadline", float("nan")), ("capture", 4), ("phase", "unknown")):
+            with self.subTest(field=field):
+                self.trial.path.write_text(json.dumps({**record, field: value}))
+                with self.assertRaises(state.Error):
+                    self.trial.off()
+        self.ops.stop.assert_not_called()
+
+
+class PublicCLI(unittest.TestCase):
+    def invoke(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            result = cli.main([str(x) for x in args])
+        return result, out.getvalue(), err.getvalue()
+
+    def test_init_render_diff_use_only_specified_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "device.json"
+            self.assertEqual(self.invoke("init", "--backend", "direct", "--config", config)[0], 0)
+            self.assertNotEqual(self.invoke("init", "--config", config)[0], 0)
+            code, backend, err = self.invoke("render", "--config", config, "--format", "backend")
+            self.assertEqual((code, err), (0, ""))
+            self.assertTrue(json.loads(backend)["outbounds"])
+            artifact = Path(tmp) / "reference"
+            artifact.write_text(backend)
+            result = self.invoke("render", "--config", config, "--format", "backend", "--diff", artifact)
+            self.assertEqual((result[0], json.loads(result[1])["identical"]), (0, True))
+            artifact.write_text("synthetic-sensitive-input")
+            result = self.invoke("render", "--config", config, "--format", "backend", "--diff", artifact)
+            self.assertEqual((result[0], json.loads(result[1])["identical"]), (1, False))
+            self.assertNotIn("synthetic-sensitive-input", "".join(result[1:]))
+
+    def test_invalid_source_diagnostics_do_not_echo_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "device.json"
+            config.write_text('{"schema_version":2,"synthetic-sensitive-input":true}')
+            code, out, err = self.invoke("render", "--config", config)
+            self.assertNotEqual(code, 0)
+            self.assertNotIn("synthetic-sensitive-input", out + err)
+
+    def test_unknown_argument_is_rejected_without_echo(self):
+        code, out, err = self.invoke("doctor", "--synthetic-sensitive-input")
+        self.assertEqual(code, 2)
+        self.assertNotIn("synthetic-sensitive-input", out + err)
+
+    def test_reject_privileged_actions_for_staged_prefix(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("cli.operate") as op:
+            for action in ("up", "off", "commit"):
+                self.assertNotEqual(self.invoke(action, "--prefix", tmp)[0], 0)
+            op.assert_not_called()
+
+
+class WorkerContract(unittest.TestCase):
+    def test_observation_reads_one_authorized_snapshot_and_redacts_identifiers(self):
+        gate = Mock(identity={"boot_id": "boot"})
+        record = {"boot": "boot", "phase": "committed", "capture": "private-token", "device": {}}
+        rt = Mock()
+        rt.status.return_value = {"capture_active": True, "policy_present": True, "table_present": True,
+                                  "transaction": "private-token", "counters": ["private-diagnostic"]}
+        output = io.StringIO()
+        with patch.object(worker, "context", return_value=gate) as context, \
+                patch.object(worker, "Trial") as trial, patch.object(worker, "Capture", return_value=rt), \
+                patch.object(worker, "safe_file"), contextlib.redirect_stdout(output):
+            trial.return_value.read.return_value = record
+            worker.run_worker("observe")
+        context.assert_called_once_with(read_only=True)
+        self.assertEqual(json.loads(output.getvalue()), {
+            "phase": "committed", "capture_active": True, "policy_present": True, "table_present": True})
+        self.assertEqual(trial.return_value.read.call_count, 2)
+        self.assertEqual([c[0] for c in rt.method_calls], ["status"])
+
+    def test_revocation_during_observation_suppresses_the_sample(self):
+        gate = Mock(identity={"boot_id": "boot"})
+        record = {"boot": "boot", "phase": "committed", "capture": "private", "device": {}}
+        with patch.object(worker, "context", return_value=gate), patch.object(worker, "Trial") as trial, \
+                patch.object(worker, "safe_file"), patch.object(worker, "Capture"), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            trial.return_value.read.side_effect = [record, None]
+            with self.assertRaises(state.Error):
+                worker.run_worker("observe")
+            self.assertEqual(output.getvalue(), "")
+
+    def test_direct_artifacts_use_the_cli_renderers_and_reject_unsupported_activation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            device = {"schema_version": 2, "backend": "direct", "capture": {"tproxy_port": 21446}}
+            path = base / "device.json"
+            path.write_text(json.dumps(device))
+            with patch.object(worker, "DEVICE", path), patch.object(worker, "STATE", base), \
+                    patch("tproxy.runtime.tools", return_value={"synthetic": True}), \
+                    patch.object(worker, "safe_file"):
+                rt = worker.Capture(device)
+                rt.prepare_direct()
+                offline = cli.render(device)
+                self.assertEqual(json.loads((base / "runtime.json").read_text()), offline["backend"])
+                self.assertIn(rt.render(token="preview"), offline["nft"])
+                self.assertIn("chain owner_fixture", rt.render(token="fixture"))
+                for extra in ({"dns": {"internal_resolvers": ["10.44.0.2"], "lease_resolvers": ["10.44.0.2"]}},
+                              {"gateway": {"destinations": [{"address": "10.44.0.1", "port": 443}]}}):
+                    with self.assertRaises(state.Error):
+                        worker.supported({**device, **extra})
+
+    def test_systemd_timer_and_unit_ownership_are_checked_with_fake_runner(self):
+        rt = Mock()
+        system = worker.System(rt)
+        record = "b" * 32
+        system.arm(record, 600)
+        calls = rt.cmd.call_args_list
+        self.assertEqual(calls[0].args[-2:], ("expire", record))
+        self.assertIn("--on-active=600s", calls[0].args)
+        self.assertEqual(calls[1].args, ("systemctl", "is-active", "--quiet", "tproxy-trial-" + record + ".timer"))
+        rt.cmd.return_value = SimpleNamespace(stdout="LoadState=loaded\nActiveState=active\n"
+                                             "FragmentPath=/synthetic/foreign-unit\n")
+        with self.assertRaises(state.Error):
+            system.stop()
+        self.assertFalse(any("stop" in c.args for c in rt.cmd.call_args_list))
+
+    def test_cli_trial_commit_and_off_share_the_worker_ledger(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            device = root / "device.json"
+            device.write_text('{"schema_version":2,"backend":"direct"}')
+            gate = SimpleNamespace(state=root, identity={"boot_id": "synthetic"},
+                                   lock=lambda role: contextlib.nullcontext())
+            ops = Mock()
+            ops.capture.return_value = "b" * 32
+            with patch.object(worker, "context", return_value=gate), patch.object(worker, "safe_file"), \
+                    patch.object(worker, "DEVICE", device), patch.object(worker, "Capture"), \
+                    patch.object(worker, "System", return_value=ops), \
+                    patch.object(cli, "DEFAULT_DEVICE", device):
+                def invoke(*args):
+                    out, err = io.StringIO(), io.StringIO()
+                    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                        self.assertEqual(cli.main(list(args)), 0)
+                    return json.loads(out.getvalue()), err.getvalue()
+                up, hint = invoke("up")
+                self.assertIn("tproxy off", hint)
+                self.assertEqual(up["seconds"], 600)
+                self.assertEqual(invoke("commit")[0]["committed"], up["transaction"])
+                worker.operate("expire", device, transaction=up["transaction"])
+                self.assertEqual(invoke("off")[0], {"authorization_removed": True})
+                ops.stop.assert_called_once()

@@ -1,0 +1,251 @@
+"""Systemd-only workers and Linux operations for the public direct backend."""
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import sys
+import time
+from pathlib import Path
+
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from core.config import direct_source, validate_v2
+from core.state import Trial
+from tproxy import health
+from tproxy.config import DEFAULTS, Error, safe_executable, safe_file
+from tproxy.runtime import Runtime, atomic, number
+
+DEVICE = Path("/etc/transparent-proxy/device.json")
+STATE = Path("/var/lib/transparent-proxy")
+WORKER = "/usr/local/lib/transparent-proxy/core/worker.py"
+SERVICE, BACKEND = "tproxy.service", "tproxy-core.service"
+
+
+def supported(device):
+    device = validate_v2(device)
+    if device["backend"] != "direct" or "dns" in device or "gateway" in device:
+        raise Error("Live activation requires the local direct IPv4 profile")
+    return device
+
+
+class Capture(Runtime):
+    def __init__(self, device):
+        self.device = supported(device)
+        capture = self.device["capture"]
+        values = dict(DEFAULTS, state_dir=str(STATE), listen_port=capture["tproxy_port"],
+                      capture_mark=int(capture["mark"], 16), bypass_mark=int(capture["bypass_mark"], 16),
+                      nft_table="tproxy_capture", route_table=10601, rule_priority=10601,
+                      lease_seconds=capture["lease_seconds"], interval_seconds=min(5, capture["lease_seconds"] // 3),
+                      local_checks=[], public_checks=[])
+        super().__init__(values, DEVICE)
+
+    def signatures(self):
+        safe_file(self.path, private=True)
+        return {"device": hashlib.sha256(self.path.read_bytes()).hexdigest()}
+
+    def render(self, scope="all", uid=None, token="validation"):
+        from platforms.linux.render_nft import render_capture
+        return render_capture(self.device, owner=token)
+
+    def prepare_direct(self):
+        from platforms.linux.controller import render_config
+        if supported(json.loads(self.path.read_bytes())) != self.device:
+            raise Error("Configuration changed since trial authorization")
+        atomic(self.state / "runtime.json", render_config(direct_source(), self.device))
+        atomic(self.meta, {"signatures": self.signatures()})
+
+
+class System:
+    def __init__(self, rt):
+        self.rt = rt
+
+    def info(self, unit):
+        keys = ("ActiveState", "FragmentPath", "DropInPaths", "NeedDaemonReload", "LoadState", "MainPID")
+        result = self.rt.cmd("systemctl", "show", unit, "--property=" + ",".join(keys))
+        data = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+        if (data.get("FragmentPath") != "/etc/systemd/system/" + unit or data.get("DropInPaths") != ""
+                or data.get("NeedDaemonReload") != "no" or data.get("LoadState") != "loaded"):
+            raise Error("Unit ownership or loaded version differs")
+        return data
+
+    def preflight(self, device):
+        from core.installation import verify_install
+        verify_install()
+        for unit in (SERVICE, BACKEND):
+            if self.info(unit).get("ActiveState") != "inactive":
+                raise Error("An existing service occupies the trial scope")
+        backend_binary()
+        if not Path("/run/systemd/system").is_dir() or os.readlink("/proc/self/ns/net") != os.readlink("/proc/1/ns/net"):
+            raise Error("System manager and host network namespace required")
+        rt = self.rt
+        if rt.nft() or rt.owned_rules() or rt.table_routes() or rt.owner.exists():
+            raise Error("Capture resources occupied")
+        if json.loads(rt.cmd("ip", "-j", "-6", "route", "show", "default").stdout):
+            raise Error("IPv6 default route outside capture scope")
+        marks = [int(device["capture"][k], 16) for k in ("mark", "bypass_mark", "tproxy_mark")]
+        for rule in rt.rules():
+            if "fwmark" in rule:
+                mask = number(rule.get("fwmask", "0xffffffff"))
+                if any(mark & mask == number(rule["fwmark"]) & mask for mark in marks):
+                    raise Error("An existing policy rule uses an overlapping mark")
+        port = str(rt.c["listen_port"])
+        if rt.cmd("ss", "-H", "-lntu", "sport", "=", ":" + port).stdout.strip():
+            raise Error("Capture port occupied")
+
+    def arm(self, transaction, seconds):
+        unit = "tproxy-trial-" + transaction
+        self.rt.cmd("systemd-run", "--unit=" + unit, "--on-active=" + str(seconds) + "s",
+                    "--timer-property=AccuracySec=1s", "/usr/bin/python3", "-B", WORKER, "expire", transaction)
+        self.rt.cmd("systemctl", "is-active", "--quiet", unit + ".timer")
+
+    def start(self):
+        self.rt.cmd("systemctl", "start", SERVICE, timeout=50)
+
+    def capture(self):
+        if self.info(SERVICE).get("ActiveState") != "active" or self.info(BACKEND).get("ActiveState") != "active":
+            raise Error("Systemd services unavailable")
+        status = self.rt.status()
+        return status["transaction"] if status["capture_active"] else None
+
+    def abandoned(self):
+        states = {self.info(unit).get("ActiveState") for unit in (SERVICE, BACKEND)}
+        if not states <= {"inactive", "failed"}:
+            return False
+        with self.rt.lock():
+            if self.rt.nft() or self.rt.owned_rules() or self.rt.table_routes():
+                return False
+            # Runtime archives a prior-boot owner only when all its resources are absent.
+            self.rt.cleanup()
+        return True
+
+    def stop(self):
+        for unit in (SERVICE, BACKEND):
+            self.info(unit)
+        self.rt.cmd("systemctl", "stop", SERVICE, BACKEND, timeout=70)
+        for unit in (SERVICE, BACKEND):
+            if self.info(unit).get("ActiveState") not in ("failed", "inactive"):
+                raise Error("Services still active")
+        with self.rt.lock():
+            self.rt.cleanup()
+
+
+def backend_binary():
+    executable = shutil.which("xray", path="/usr/local/bin:/usr/bin:/usr/sbin")
+    if not executable:
+        raise Error("Install Xray before activation")
+    safe_executable(executable)
+    return executable
+
+
+def context(*, read_only=False):
+    if sys.platform != "linux" or os.geteuid() != 0:
+        raise Error("Linux root required for activation")
+    # Establish a trusted directory before reading any transaction snapshot.
+    rt = Capture({"schema_version": 2, "backend": "direct"})
+    if not read_only:
+        rt.directory()
+    return rt
+
+
+@contextlib.contextmanager
+def operator_lock(gate):
+    # Queued expiry must survive a concurrent commit/off that ultimately fails.
+    fd = os.open(gate.state / "operator.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def operate(action, path=DEVICE, seconds=None, transaction=None):
+    if path != DEVICE:
+        raise Error("Installed scope required")
+    gate = context()
+    with operator_lock(gate):
+        ledger = Trial(gate.state, None, gate.identity["boot_id"])
+        if action == "up":
+            safe_file(path, private=True)
+            device = supported(json.loads(path.read_bytes()))
+            ledger.ops = System(Capture(device))
+            record = ledger.start(device, seconds)
+            return {"trial_active": True, "transaction": record["id"], "seconds": seconds}
+        record = ledger.read()
+        if record is not None:
+            ledger.ops = System(Capture(record["device"]))
+        if action == "off":
+            return {"authorization_removed": ledger.off()}
+        if action == "commit":
+            return {"committed": ledger.commit(), "scope": "current-boot"}
+        if action == "expire":
+            ledger.expire(transaction)
+            return {}
+        raise Error("Unknown worker action")
+
+
+def run_worker(action):
+    gate = context(read_only=True) if action == "observe" else context()
+    ledger = Trial(gate.state, None, gate.identity["boot_id"])
+    if action == "observe":
+        safe_file(ledger.path, private=True)
+    record = ledger.read()
+    if not record or record["boot"] != gate.identity["boot_id"]:
+        raise Error("No current boot authorization")
+    rt = Capture(record["device"])
+    if action == "cleanup":
+        with rt.lock():
+            rt.cleanup()
+        return
+    if record["phase"] == "arming":
+        raise Error("Rollback timer not armed")
+    if record["phase"] == "trial" and time.monotonic() >= record["deadline"]:
+        raise Error("Authorization expired")
+    if action == "observe":
+        if not record["capture"]:
+            raise Error("Capture has not been verified")
+        sample = rt.status()
+        if (ledger.read() != record or record["phase"] == "trial" and time.monotonic() >= record["deadline"]):
+            raise Error("Authorization changed during observation")
+        print(json.dumps({"phase": record["phase"], "table_present": bool(sample["table_present"]),
+                          "policy_present": bool(sample["policy_present"]),
+                          "capture_active": bool(sample["capture_active"] and sample["transaction"] == record["capture"])}))
+    elif action == "backend":
+        with rt.lock():
+            rt.prepare_direct()
+        executable = backend_binary()
+        os.execve(executable, [executable, "run", "-config", str(rt.state / "runtime.json")],
+                  {"PATH": "/usr/bin:/bin", "LANG": "C"})
+    elif action == "run":
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            pid = System(rt).info(BACKEND).get("MainPID", "0")
+            if pid.isdigit() and int(pid) > 1:
+                port = str(rt.c["listen_port"])
+                sockets = rt.cmd("ss", "-H", "-lnutp", "sport", "=", ":" + port).stdout
+                owned = {line.split()[0] for line in sockets.splitlines() if
+                         "127.0.0.1:" + port in line.split() and re.search(r"\bpid=" + pid + r",", line)}
+                if {"tcp", "udp"} <= owned:
+                    break
+            time.sleep(.1)
+        else:
+            raise Error("Backend listeners do not match service identity")
+        health.supervise(rt)
+    else:
+        raise Error("Worker not supported for this profile")
+
+
+if __name__ == "__main__":
+    try:
+        if len(sys.argv) == 3 and sys.argv[1] == "expire" and re.fullmatch("[0-9a-f]{32}", sys.argv[2]):
+            operate("expire", transaction=sys.argv[2])
+        elif len(sys.argv) == 2:
+            run_worker(sys.argv[1])
+        else:
+            raise Error("Invalid worker command")
+    except (Error, OSError, RuntimeError, ValueError, KeyError, TypeError):
+        print("tproxy worker rejected the operation", file=sys.stderr)
+        raise SystemExit(1)

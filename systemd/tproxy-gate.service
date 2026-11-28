@@ -1,0 +1,15 @@
+[Unit]
+Description=Transparent proxy egress lock
+After=network-pre.target local-fs.target
+Before=docker.service
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 -B /usr/local/lib/transparent-proxy/platforms/linux/guard/host_lock.py apply --config /etc/transparent-proxy/settings.json
+ExecStop=/usr/bin/python3 -B /usr/local/lib/transparent-proxy/platforms/linux/guard/host_lock.py remove --config /etc/transparent-proxy/settings.json
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

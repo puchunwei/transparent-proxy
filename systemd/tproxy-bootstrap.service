@@ -1,0 +1,14 @@
+[Unit]
+Description=Validate durable transparent proxy intent
+After=local-fs.target
+Before=tproxy.service
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 -B /usr/local/lib/transparent-proxy/platforms/linux/guard/bootstrap.py prepare
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
