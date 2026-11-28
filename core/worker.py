@@ -36,11 +36,12 @@ class Capture(Runtime):
     def __init__(self, device):
         self.device = supported(device)
         capture = self.device["capture"]
+        checks = self.device.get("checks", {})
         values = dict(DEFAULTS, state_dir=str(STATE), listen_port=capture["tproxy_port"],
                       capture_mark=int(capture["mark"], 16), bypass_mark=int(capture["bypass_mark"], 16),
                       nft_table="tproxy_capture", route_table=10601, rule_priority=10601,
                       lease_seconds=capture["lease_seconds"], interval_seconds=min(5, capture["lease_seconds"] // 3),
-                      local_checks=[], public_checks=[])
+                      local_checks=list(checks.get("local", [])), public_checks=list(checks.get("public", [])))
         super().__init__(values, DEVICE)
 
     def signatures(self):
@@ -73,6 +74,10 @@ class System:
         return data
 
     def preflight(self, device):
+        # A copied device file must not start capture on another machine. Cleanup paths skip this check.
+        expected = device.get("expect", {}).get("hostname")
+        if expected is not None and os.uname().nodename != expected:
+            raise Error("Device configuration belongs to another host")
         from core.installation import verify_install
         verify_install()
         for unit in (SERVICE, BACKEND):

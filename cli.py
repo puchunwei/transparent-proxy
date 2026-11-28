@@ -45,13 +45,24 @@ def render(device, source_path=None):
     return {"backend": backend, "nft": nft}
 
 
+def write_new(path, data):
+    # Never overwrite: an existing device file, live or not, stays untouched.
+    path = Path(os.path.abspath(path))
+    if path.is_symlink() or path.parent.resolve() != path.parent:
+        raise ValueError("Unsafe output path")
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(data)
+    return path
+
+
 def parser():
     common = SafeParser(add_help=False)
     common.add_argument("--config", type=Path, default=argparse.SUPPRESS)
     common.add_argument("--prefix", type=Path, default=argparse.SUPPRESS)
     result = SafeParser(prog="tproxy", parents=[common])
     commands = result.add_subparsers(dest="action", required=True)
-    for name in ("doctor", "init", "render", "up", "commit", "off", "uninstall"):
+    for name in ("doctor", "init", "render", "migrate-config", "up", "commit", "off", "uninstall"):
         command = commands.add_parser(name, parents=[common])
         if name == "doctor":
             command.add_argument("--dependencies-only", action="store_true")
@@ -62,6 +73,9 @@ def parser():
             command.add_argument("--source", type=Path)
             command.add_argument("--format", choices=("both", "backend", "nft"), default="both")
             command.add_argument("--diff", type=Path, metavar="RENDERED_FILE")
+        elif name == "migrate-config":
+            command.add_argument("--from", dest="legacy_device", type=Path, required=True, metavar="V1_DEVICE")
+            command.add_argument("--write", type=Path, metavar="NEW_V2_DEVICE")
         elif name == "up":
             command.add_argument("--trial", default="10m")
         elif name == "uninstall":
@@ -122,6 +136,11 @@ def main(argv=None):
             actual = hashlib.sha256(content.encode()).hexdigest()
             print(canonical({"identical": actual == expected, "reference_sha256": expected, "rendered_sha256": actual}))
             return int(actual != expected)
+        elif args.action == "migrate-config":
+            from core.migrate import migrate_v1
+            info = migrate_v1(json.loads(args.legacy_device.read_bytes()))
+            if args.write is not None:
+                info["written"] = str(write_new(args.write, (canonical(info["device"]) + "\n").encode("utf-8")))
         elif args.action == "doctor":
             # An alternate prefix inventories the staging tree without probing live services.
             info = {"platform": sys.platform, "mode": "offline"}

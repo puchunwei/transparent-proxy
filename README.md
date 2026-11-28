@@ -15,6 +15,8 @@ python3 cli.py render --config examples/device.v2.minimal.json --format backend
 | v2 external Xray source, host DNS or gateway destinations | Yes | Rejected at preflight |
 | v1 device | Compatibility render using independent operator settings | Separate legacy deployment |
 
+`tproxy migrate-config --from V1_DEVICE` prints a v2 draft and lists which legacy keys the public runtime can already execute and which capability areas are still missing. It writes nothing by default.
+
 For a new deployment, use `./install.sh` on a disposable VM with console access and supply a trusted Xray executable separately. The installer provides the host/direct IPv4 runtime, seven guard modules and five systemd units, including the optional gate and bootstrap. Gateway and backend binaries require separate provisioning. The retained `install.py` describes the legacy installation layout. Both installers target the same library directory, so use a clean VM for migration. [Migration](docs/migration.md)
 
 The default trial lasts ten minutes. To keep it for the current boot, verify connectivity and run `tproxy commit`. Run `tproxy off` to remove owned capture resources. [Quickstart](docs/quickstart.md) · [Compatibility record](docs/compatibility.md)

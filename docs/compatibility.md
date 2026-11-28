@@ -2,16 +2,16 @@
 
 This checkout targets Linux IPv4. The macOS implementation is planned.
 
-On 2026-11-28 with Python 3.11.13, all four public test runs passed: 251 base and adapter tests, 27 compatibility tests and 58 public review tests (336 total, zero skips, exit code 0 per run). Each umask (`0002` and `0022`) was tested both with and without the private wordlist. After the temporary-prefix install and uninstall round trip, purge left 0 files, 0 symbolic links and 0 directories.
+On 2026-11-29 with Python 3.11.13, the public suites passed 251 base and adapter tests, 27 compatibility tests and 69 public review tests (347 total, zero skips, exit code 0 per run) under umask `0002` and `0022`, and again with the private wordlist under `0002`. After the temporary-prefix install, initialization, ordinary uninstall and purge, the prefix contained 0 files, 0 symbolic links and 0 directories. The installed CLI ran `migrate-config`.
 
 | Check | Evidence and scope |
 | --- | --- |
 | Original suites | Five suites cover the Linux adapters and the legacy runtime using synthetic inputs. |
 | Compatibility suite | Covers default and explicit paths, startup authorization, ownership, refusal and recovery reporting. |
-| Public CLI and schema | Synthetic direct and external-source rendering, separate DNS lease authorization, parameter overrides and invalid input. |
+| Public CLI and schema | Synthetic direct and external-source rendering, separate DNS lease authorization, parameter overrides, health checks, expected host name, legacy device migration and invalid input. |
 | Installer | Temporary-prefix installation, invocation of the installed CLI, idempotency, integrity checks, ordinary uninstall and registered configuration purge. |
 | Transaction | Local tests simulate the service manager and kernel. They check timer arming, capture identity, expiry, commit, off and rollback after an error. |
-| Private v1 parity | Pending for the current checkout. The operator must compare the original source, backend and nft hashes and the structural assertions. |
+| Private v1 parity | Passed on 2026-11-29 in the operator's private environment for this checkout: source, backend and nft hashes and the structural assertions matched the reference. |
 | Ubuntu 22.04/24.04 and packet path | Pending on a disposable IPv4 VM with systemd, Xray and console access. Verify capture, connectivity during trial, timer delivery and restoration after off. |
 
 Use [Testing](../TESTING.md) to reproduce the local checks. The [VM procedure](quickstart.md) describes the independent live test. An authorized VM tester should record the distribution, kernel, systemd and Xray versions, prior rules, routes, test traffic and final inventories.

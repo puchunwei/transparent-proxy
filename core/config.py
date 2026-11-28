@@ -3,6 +3,7 @@
 import ipaddress
 import re
 from pathlib import PurePosixPath
+from urllib.parse import urlsplit
 
 
 CAPTURE_DEFAULTS = {
@@ -12,6 +13,10 @@ CAPTURE_DEFAULTS = {
 }
 DNS_PORT = 29753
 PRIVATE = tuple(ipaddress.IPv4Network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+# Same limits as the runtime health supervisor; local failures withdraw capture,
+# public failures are observed only.
+CHECK_LIMITS = {"local": 8, "public": 4}
+HOSTNAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?\Z")
 
 
 def minimal_device():
@@ -52,6 +57,30 @@ def private_ip(value):
     return str(address)
 
 
+def check_urls(values, kind):
+    if (not isinstance(values, list) or len(values) > CHECK_LIMITS[kind]
+            or any(not isinstance(value, str) for value in values) or len(set(values)) != len(values)):
+        raise ValueError("Invalid health check list")
+    for url in values:
+        try:
+            parts = urlsplit(url)
+            if (parts.scheme not in ("http", "https") or not parts.hostname or parts.username
+                    or parts.password or parts.query or parts.fragment
+                    or any(character in url for character in "\r\n\x00")):
+                raise ValueError(url)
+            parts.port
+        except ValueError:
+            raise ValueError("Health URLs must be HTTP(S) without credentials, query or fragment") from None
+        if kind == "local" and parts.hostname != "localhost":
+            try:
+                loopback = ipaddress.ip_address(parts.hostname).is_loopback
+            except ValueError:
+                loopback = False
+            if not loopback:
+                raise ValueError("Local health checks must address loopback")
+    return list(values)
+
+
 def resolver_list(values):
     if not isinstance(values, list) or not 1 <= len(values) <= 16:
         raise ValueError("Configure one to sixteen resolvers")
@@ -62,7 +91,7 @@ def resolver_list(values):
 
 
 def validate_v2(device):
-    fields(device, {"schema_version", "backend", "source_config", "capture", "dns", "gateway"},
+    fields(device, {"schema_version", "backend", "source_config", "capture", "dns", "gateway", "checks", "expect"},
            {"schema_version", "backend"})
     if type(device["schema_version"]) is not int or device["schema_version"] != 2:
         raise ValueError("Unsupported device schema version")
@@ -127,4 +156,15 @@ def validate_v2(device):
                 raise ValueError("Duplicate gateway endpoint or reserved DNS port")
             destinations.append(entry)
         normalized["gateway"] = {"destinations": destinations}
+
+    if "checks" in device:
+        checks = device["checks"]
+        fields(checks, CHECK_LIMITS)
+        normalized["checks"] = {kind: check_urls(checks.get(kind, []), kind) for kind in CHECK_LIMITS}
+    if "expect" in device:
+        expect = device["expect"]
+        fields(expect, {"hostname"}, {"hostname"})
+        if not isinstance(expect["hostname"], str) or not HOSTNAME.match(expect["hostname"]):
+            raise ValueError("Invalid expected hostname")
+        normalized["expect"] = {"hostname": expect["hostname"]}
     return normalized
