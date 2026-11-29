@@ -12,7 +12,8 @@ On 2026-11-29 with Python 3.11.13, the public suites passed 251 base and adapter
 | Installer | Temporary-prefix installation, invocation of the installed CLI, idempotency, integrity checks, ordinary uninstall and registered configuration purge. |
 | Transaction | Local tests simulate the service manager and kernel. They check timer arming, capture identity, expiry, commit, off and rollback after an error. |
 | Private v1 parity | Passed on 2026-11-29 in the operator's private environment for this checkout: source, backend and nft hashes and the structural assertions matched the reference. |
-| Ubuntu 22.04/24.04 and packet path | Pending on a disposable IPv4 VM with systemd, Xray and console access. Verify capture, connectivity during trial, timer delivery and restoration after off. |
+| Real-kernel v2 capture | Passed on 2026-11-29 in unprivileged namespaces on Linux 5.10, nftables 1.0.4, iproute2 6.2.0 and Xray 26.4.25 for the default and a custom identifier set: TCP and UDP capture, original UDP peer, private destinations untouched, lease expiry and renewal, exact cleanup. Host policy rules, routes, links and nft tables were unchanged. |
+| Ubuntu 22.04/24.04 and packet path | Pending on a disposable IPv4 VM with systemd, Xray and console access. Verify systemd ordering, connectivity during trial, timer delivery and restoration after off. |
 
 Use [Testing](../TESTING.md) to reproduce the local checks. The [VM procedure](quickstart.md) describes the independent live test. An authorized VM tester should record the distribution, kernel, systemd and Xray versions, prior rules, routes, test traffic and final inventories.
 

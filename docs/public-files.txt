@@ -86,6 +86,7 @@ tests/integration_dns.py
 tests/integration_namespace.py
 tests/integration_namespace_guard.py
 tests/integration_namespace_tcp22.py
+tests/integration_v2_capture.py
 tests/test_health.py
 tests/test_install.py
 tests/test_namespace_guard.py

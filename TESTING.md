@@ -24,4 +24,17 @@ An operator supplies `TPROXY_PARITY_DEVICE` and `TPROXY_PARITY_GOLDEN` as paths 
 ./run-tests.sh --parity
 ```
 
-Require **351 + 4 OK**, with zero skipped tests. Missing inputs, skipped assertions or changed hashes fail the gate. Keep this check in an authorized private environment. Public CI uses synthetic examples. Installation tests exercise temporary prefixes. Host packet traversal, timer delivery and network restoration need a VM trial. [Compatibility record](docs/compatibility.md)
+Require **351 + 4 OK**, with zero skipped tests. Missing inputs, skipped assertions or changed hashes fail the gate. Keep this check in an authorized private environment. Public CI uses synthetic examples. Installation tests exercise temporary prefixes. Systemd ordering, timer delivery and network restoration need a VM trial. [Compatibility record](docs/compatibility.md)
+
+## Real-kernel capture check
+
+`tests/integration_v2_capture.py` applies the same nft rules, policy routing and direct Xray backend that `tproxy up` installs, inside throwaway namespaces. Run it as an ordinary user; the unprivileged user namespace cannot change the host network:
+
+```sh
+unshare --user --map-root-user --net --mount \
+  python3 -I -B tests/integration_v2_capture.py \
+  --host-netns "$(readlink /proc/self/ns/net)" --host-mntns "$(readlink /proc/self/ns/mnt)" \
+  --xray /path/to/xray
+```
+
+The script refuses to start in the host network or mount namespace, or in a namespace that is not empty. For the default identifiers and for a custom set it checks TCP and UDP capture, UDP replies from the original destination, untouched private destinations, lease expiry, renewal and exact cleanup, and ends with `{"result": "pass"}`. It needs a kernel with nftables TPROXY and unprivileged user namespaces, and takes about a minute. Compare the host's policy rules, routes, links and nft tables before and after a run.
