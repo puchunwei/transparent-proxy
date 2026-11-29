@@ -81,23 +81,51 @@ Releases are published on GitHub as `transparent-proxy-VERSION.tar.gz` with a `.
 {"repository": "OWNER/transparent-proxy", "check": ["/root/tproxy-site/acceptance.sh"], "check_timeout": 900}
 ```
 
+The archive's SHA-256 must match the published checksum, and only regular files and directories are unpacked, into `/var/lib/transparent-proxy/downloads/`. A failed download changes nothing. A running trial is refused; durable capture or stopped capture can be upgraded.
+
+### From v0.2.2 to v0.3.0
+
+Upgrade to v0.2.3 first. Each upgrade runs a copy of the manager installed **before** that upgrade. The v0.2.2 manager refuses to remove active or enabled units. The v0.2.3 bridge keeps all twelve unit files and installs a manager that can retire seven helpers and restore their previous state on rollback.
+
+Prepare the configured site check to validate both layouts. The commands below run as root and follow each upgrade until it finishes. If the terminal disconnects, or you add `--no-follow`, poll `"$T" upgrade --status` and match the `id` to the one printed at launch. Wait while the state is `staged` or `running`. For `refused`, `rolled_back` or `rollback_failed`, stop at that hop and inspect the recorded error and checks.
+
+**First hop.** Install the bridge and inspect its result.
+
 ```sh
-"$T" upgrade --dry-run           # files that would change
-"$T" upgrade                     # latest stable release
-"$T" upgrade --version v0.3.0    # a specific release, also a prerelease or an older one
-"$T" upgrade --from /path/repo   # a local checkout (development or when GitHub is unreachable)
+T=/usr/local/bin/tproxy
+"$T" upgrade --version v0.2.3
 "$T" upgrade --status
 ```
 
-The archive's SHA-256 must match the published checksum, and only regular files and directories are unpacked, into `/var/lib/transparent-proxy/downloads/`. A failed download changes nothing. A running trial is refused; durable capture or stopped capture can be upgraded.
+Proceed only when the run reports `state: upgraded` and `source.version: v0.2.3`. Confirm the configured site check passed in the twelve-unit layout. On a host with durable capture running, check both services individually and repeat the DNS, egress and application probes above.
+
+```sh
+systemctl is-active tproxy.service
+systemctl is-active tproxy-core.service
+```
+
+**Second hop.** Use the installed bridge to migrate to the five-unit release.
+
+```sh
+"$T" upgrade --version v0.3.0
+"$T" upgrade --status
+```
+
+Require `state: upgraded`, `source.version: v0.3.0` and a passing configured site check. Inspect the installed unit files. A stock v0.3.0 installation lists `tproxy.service`, `tproxy-core.service`, `tproxy-gate.service`, `tproxy-network.service` and `tproxy-boot.service`. With capture running, check the current generation with `observe` and repeat the traffic probes.
+
+```sh
+systemctl list-unit-files 'tproxy*.service' 'tproxy*.timer' --no-pager
+"$T" observe
+```
+
+During the second hop the bridge records helper activity, timer state and persistent or runtime enablement links. Its site check receives the installed release digest in `TPROXY_RELEASE` and the start of the current phase in `TPROXY_ACCEPTANCE_SINCE`. On rollback it runs the same check with the previous digest and a separate `TPROXY_UPGRADE_DIR` for that attempt's evidence.
+
+### Other upgrade options
+
+Use `"$T" upgrade --version TAG --dry-run` to preview a named release, `"$T" upgrade` for the latest stable release, or `"$T" upgrade --from /path/repo` for a trusted checkout.
 
 The upgrade runs in a transient `tproxy-upgrade-ID.service`, so a closed terminal does not interrupt it. It stops only the capture services, replaces the files, reloads systemd and starts capture through the durable startup path. The egress gate, the Docker network service and Docker stay up; the gate's rules are reapplied in one transaction when they change. Capture, the DNS lease, the configured listeners, a fresh egress audit sample and services that stay up without restarting for 15 seconds must all pass, followed by the configured `check` (run as root, output discarded, `TPROXY_RELEASE` holds the new release digest and `TPROXY_UPGRADE_DIR` the upgrade's private directory). `--check COMMAND` replaces it for one run and `--no-site-check` skips it, which the result records. Any failure, or a stop request, restores the previous files and restarts the previous capture. During the switch the host has no transparent capture for a few seconds and the gate keeps blocking native traffic. Records are kept under `/var/lib/transparent-proxy/upgrades/` and name the release or checkout installed. If the host restarts during an upgrade, run `"$T" upgrade --recover` to restore the previous release.
 
 Maintainers publish by setting `version` in `pyproject.toml`, committing to `main` and pushing a `vX.Y.Z` tag (`vX.Y.Z-rc1` for a prerelease). The release workflow refuses a tag that is not on `main` or does not match the version, runs the public suites, builds with `scripts/build-release.py` and creates the release.
 
 To retire capture and its durable intent, run `"$T" off`, verify original connectivity, then `"$T" uninstall --dry-run`. The normal uninstall preserves private configuration. Redistribute the public project with its [MIT license](../LICENSE) and keep your credentials, real device, renders, audit records and operational logs in your own private storage.
-### Upgrading to the five-unit layout
-
-Install and verify v0.2.3 first when upgrading from v0.2.2 or earlier. This bridge keeps all twelve unit definitions. The installed manager handles the next upgrade and can retire the seven old helpers. Before stopping capture, it verifies the installed files and records each helper's active state, timer state and persistent or runtime dependency links. A locally overridden unit requires operator review.
-
-Configure the site acceptance command before migration. It receives the digest of the installed candidate or restored release in `TPROXY_RELEASE` and the phase start time in `TPROXY_ACCEPTANCE_SINCE`. Store evidence under `TPROXY_UPGRADE_DIR`. Each rollback attempt gets its own directory. A failed check on the restored release produces `rollback_failed`.
