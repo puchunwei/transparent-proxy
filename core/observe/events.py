@@ -129,11 +129,15 @@ class Store:
         os.replace(tmp, path)
 
 
-def rules(bridges=False):
+def rules(bridges=False, generation=None):
     chains = [('output', 'output', '', -321), ('late_output', 'output', '', -11),
               ('late_post', 'postrouting', '', -11)]
     if bridges: chains += [('docker', 'prerouting', 'iifname "br-*" ', -321), ('docker0', 'prerouting', 'iifname "docker0" ', -321)]
     text = f'table inet {TABLE} {{\n chain {OWNER} {{ }}\n'
+    if generation is not None:
+        if not re.fullmatch('[0-9a-f]{32}', generation):
+            raise ValueError('invalid capture generation')
+        text += f' chain generation_{generation} {{ }}\n'
     for name, hook, prefix, priority in chains:
         for proto in ('tcp', 'udp', 'other'):
             text += f' counter {name}_{proto}_eligible {{ }}\n counter {name}_{proto}_sampled {{ }}\n'
@@ -155,13 +159,24 @@ def command(args, data=None):
     return subprocess.run(args, input=data, text=True, capture_output=True, timeout=5)
 
 
-def owned():
+def owned(generation=None):
     result = command(['nft', '-j', 'list', 'table', 'inet', TABLE])
     if result.returncode == 1 and 'No such file' in result.stderr: return False
     if result.returncode: raise RuntimeError('observer-table-unreadable')
-    if not any(r.get('chain', {}).get('name') == OWNER for r in json.loads(result.stdout)['nftables']):
+    names = {r.get('chain', {}).get('name') for r in json.loads(result.stdout)['nftables']}
+    if OWNER not in names or generation is not None and 'generation_' + generation not in names:
         raise RuntimeError('foreign-observer-table')
     return True
+
+
+def remove_generation(generation):
+    if not re.fullmatch('[0-9a-f]{32}', generation):
+        raise ValueError('invalid capture generation')
+    if owned(generation):
+        # The marker check and removal are one nft transaction.
+        text = f'flush chain inet {TABLE} generation_{generation}\ndelete table inet {TABLE}\n'
+        if command(['nft', '-f', '-'], text).returncode or owned(generation):
+            raise RuntimeError('observer-table-cleanup-failed')
 
 
 def counters():
@@ -176,14 +191,17 @@ def counters():
     return result
 
 
-def cleanup(store, scope, namespace, installed, lock):
+def cleanup(store, scope, namespace, installed, lock, generation=None):
     try:
-        if installed and owned():
+        if installed and owned(generation):
             try:
                 store.append(dict(kind='counters', scope=scope, namespace=namespace, counters=counters()))
             finally:
                 # Disk-full or failed retention must never prevent rule cleanup.
-                command(['nft', 'delete', 'table', 'inet', TABLE])
+                if generation is None:
+                    command(['nft', 'delete', 'table', 'inet', TABLE])
+                else:
+                    remove_generation(generation)
     finally:
         try: store.status(dict(active=False, scope=scope, namespace=namespace))
         finally: os.close(lock)
@@ -204,8 +222,9 @@ def worker(directory, scope, bridges=False):
     installed = False
     parser = TraceParser(scope)
     namespace = os.readlink('/proc/self/ns/net')
+    generation = os.environ.get("TPROXY_CAPTURE_GENERATION")
     try:
-        text = (f'delete table inet {TABLE}\n' if owned() else '') + rules(bridges)
+        text = (f'delete table inet {TABLE}\n' if owned(generation) else '') + rules(bridges, generation)
         if command(['nft', '-c', '-f', '-'], text).returncode: raise RuntimeError('observer-check-failed')
         # nft JSON trace is not supported by all deployed versions; parse numeric
         # text into an allowlist. Never send raw stdout/stderr to the service journal.
@@ -243,7 +262,7 @@ def worker(directory, scope, bridges=False):
             monitor.terminate()
             try: monitor.wait(timeout=3)
             except subprocess.TimeoutExpired: monitor.kill(); monitor.wait()
-        cleanup(store, scope, namespace, installed, lock)
+        cleanup(store, scope, namespace, installed, lock, generation)
 
 
 def report(directory, hours=24, include_diagnostics=False):

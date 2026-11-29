@@ -1,7 +1,0 @@
-[Unit]
-Description=Transparent proxy host DNS health report
-
-[Service]
-Type=oneshot
-ExecStart=/usr/bin/python3 -B /usr/local/lib/transparent-proxy/core/worker.py dns-health
-UMask=0077

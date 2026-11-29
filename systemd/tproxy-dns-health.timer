@@ -1,7 +1,0 @@
-[Unit]
-Description=Periodic transparent proxy host DNS health report
-PartOf=tproxy-dns.service
-
-[Timer]
-OnActiveSec=1min
-OnUnitActiveSec=1min

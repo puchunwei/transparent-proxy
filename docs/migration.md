@@ -44,9 +44,9 @@ The command writes nothing by default. `--write NEW_FILE` creates a new `0600` f
 | --- | --- | --- |
 | Launcher | `/usr/local/bin/transparent-proxy` | `/usr/local/bin/tproxy` |
 | Configuration | `/etc/transparent-proxy/config.json` by default, operator-selected at installation | `/etc/transparent-proxy/device.json`, created on request by `tproxy init` |
-| Runtime units | `transparent-proxy.service`, `transparent-proxy-xray.service`, `transparent-proxy-observe.service` | `tproxy.service`, `tproxy-core.service`, `tproxy-observe.service` |
+| Runtime units | `transparent-proxy.service`, `transparent-proxy-xray.service`, `transparent-proxy-observe.service` | `tproxy.service` and `tproxy-core.service`. Run `tproxy observe` for a live snapshot. |
 | Egress gate | Deployment gate | `tproxy-gate.service` reads `/etc/transparent-proxy/settings.json` created by `tproxy init --gate`. An empty `proxy_ips` list rejects activation. |
-| Bootstrap | Deployment bootstrap | `tproxy-bootstrap.service` reads `/etc/transparent-proxy/lifecycle.json` and manages `/etc/transparent-proxy/activation.json`. |
+| Bootstrap | Deployment bootstrap | The pre-start step of `tproxy-boot.service` reads `/etc/transparent-proxy/lifecycle.json` and manages `/etc/transparent-proxy/activation.json`. |
 | Install manifest | `/usr/local/lib/transparent-proxy/installation.json` | `/var/lib/transparent-proxy/install-manifest.json` |
 | Library directory | `/usr/local/lib/transparent-proxy` | `/usr/local/lib/transparent-proxy` |
 

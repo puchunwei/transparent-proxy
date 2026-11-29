@@ -12,14 +12,14 @@ python3 cli.py render --config examples/device.v2.minimal.json --format backend
 | Profile | Offline render | Live trial |
 | --- | --- | --- |
 | v2 direct IPv4 host capture | Yes | Linux host with systemd and Xray |
-| v2 host DNS in `relay`, `split` or `fake` mode | Yes | Same, plus the lease and health units |
+| v2 host DNS in `relay`, `split` or `fake` mode | Yes | The capture supervisor renews the lease and reports DNS health |
 | v2 external Xray source with explicit listeners, exclusions, audit and maintenance | Yes | Same, with the source as a root-owned private file |
 | v2 gateway destinations | Yes | Rejected at preflight |
 | v1 device | Compatibility render using independent operator settings | Separate legacy deployment |
 
 `tproxy migrate-config --from V1_DEVICE` prints a v2 draft and lists which legacy keys the public runtime can already execute and which capability areas are still missing. It writes nothing by default.
 
-For a new deployment, use `./install.sh` on a disposable VM with console access and supply a trusted Xray executable separately. The installer includes the IPv4 capture runtime, systemd units for DNS, egress controls, optional traffic logging and durable startup, and a Docker ordering drop-in. The retained `install.py` describes the legacy installation layout. Both installers target the same library directory, so use a clean VM for migration. [Migration](docs/migration.md) Upgrade an installed host to a published release with `tproxy upgrade`, which rolls back automatically if the new release does not come up healthy. [Upgrade](docs/deploy-host.md#upgrade-in-place)
+For a new deployment, use `./install.sh` on a disposable VM with console access and supply a trusted Xray executable separately. The installer includes five permanent systemd services for the egress gate, Docker network, backend, boot and capture, plus a Docker ordering drop-in. The capture supervisor also runs configured DNS, egress checks and traffic logging. The retained `install.py` describes the legacy installation layout. Both installers target the same library directory, so use a clean VM for migration. [Migration](docs/migration.md) Upgrade an installed host to a published release with `tproxy upgrade`, which rolls back automatically if the new release does not come up healthy. [Upgrade](docs/deploy-host.md#upgrade-in-place)
 
 The default trial lasts ten minutes. To keep it for the current boot, verify connectivity and run `tproxy commit`; `tproxy enable` then starts the verified device at every boot. Run `tproxy off` to remove owned capture resources. [Quickstart](docs/quickstart.md) · [Compatibility record](docs/compatibility.md)
 

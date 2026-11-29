@@ -16,7 +16,7 @@ class ObservationService(unittest.TestCase):
             runtime = Mock(device=validate_v2(raw))
             System(runtime).start()
             starts = [call.args[-1] for call in runtime.cmd.call_args_list]
-            self.assertEqual("tproxy-logs.service" in starts, enabled is True)
+            self.assertEqual(starts, ["tproxy.service"])
         for bad in ("true", 1, None):
             with self.assertRaises(ValueError):
                 validate_v2(dict(minimal_device(), logging={"enabled": bad}))

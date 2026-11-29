@@ -177,7 +177,7 @@ def migrate_v1(device):
             else:
                 draft["audit"] = audit
                 report.append(_entry(key, "mapped", "audit.expected_exit_ip",
-                                     note="Audited through public_probe_url by the report-only tproxy-audit service."))
+                                     note="Audited through public_probe_url by the capture supervisor."))
         elif key == "native_public_udp_baseline":
             if value == PINNED_NATIVE_UDP:
                 report.append(_entry(key, "equivalent",

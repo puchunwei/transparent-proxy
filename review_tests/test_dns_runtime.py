@@ -182,12 +182,12 @@ class DivertOwnership(unittest.TestCase):
         with self.assertRaisesRegex(Error, "offline rendering only"):
             worker.supported(dict(minimal_device(), gateway={"destinations": [{"address": "10.44.0.1", "port": 443}]}))
 
-    def test_trial_units_include_dns_only_when_configured(self):
+    def test_dns_runs_inside_capture(self):
         system = worker.System(self.rt)
         with patch.object(self.rt, "cmd") as cmd:
             system.start()
         self.assertEqual([call.args[:3] for call in cmd.call_args_list],
-                         [("systemctl", "start", "tproxy.service"), ("systemctl", "start", "tproxy-dns.service")])
+                         [("systemctl", "start", "tproxy.service")])
         plain = worker.System(worker.Capture(minimal_device()))
         with patch.object(plain.rt, "cmd") as cmd:
             plain.start()

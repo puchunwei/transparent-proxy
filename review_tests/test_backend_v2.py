@@ -306,11 +306,11 @@ class Worker(unittest.TestCase):
         with patch.object(worker.socket, "getaddrinfo", side_effect=OSError("no name")), self.assertRaises(OSError):
             rt.render(token="fixture")
 
-    def test_trial_units_include_audit_only_when_configured(self):
+    def test_audited_and_plain_profiles_manage_the_two_capture_units(self):
         audited = worker.Capture(dict(self.device, audit={"expected_exit_ip": "88.1.2.3",
                                                           "trace_url": "https://example.com/cdn-cgi/trace"}))
-        self.assertIn("tproxy-audit.service", worker.System(audited).units())
-        self.assertNotIn("tproxy-audit.service", worker.System(self.rt).units())
+        for rt in (audited, self.rt):
+            self.assertEqual(("tproxy.service", "tproxy-core.service"), worker.System(rt).units())
 
 
 class Audit(unittest.TestCase):

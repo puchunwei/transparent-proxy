@@ -45,8 +45,8 @@ dig +time=3 +tries=1 @"$RESOLVER" "$DNS_NAME" A
 "$T" up --trial 10m
 systemctl is-active tproxy.service
 systemctl is-active tproxy-core.service
-systemctl is-active tproxy-dns.service
-journalctl -b -u tproxy-dns.service -n 10 --no-pager
+"$T" observe
+journalctl -b -u tproxy.service -n 30 --no-pager
 dig +time=3 +tries=1 @"$RESOLVER" "$DNS_NAME" A
 dig +tcp +time=3 +tries=1 @"$RESOLVER" "$DNS_NAME" A
 getent ahostsv4 "$DNS_NAME"
@@ -67,9 +67,11 @@ systemctl is-enabled tproxy-boot.service
 systemctl is-enabled tproxy-gate.service
 ```
 
-Schedule a reboot with console access and your site's recovery procedure ready. After reconnecting, verify `tproxy-bootstrap.service`, `tproxy-boot.service`, `tproxy.service`, `tproxy-core.service` and `tproxy-dns.service` individually with `systemctl is-active`. Read `journalctl -b -u tproxy-boot.service`. Repeat the DNS, egress, UDP and application checks above to validate this boot. The installed program verifies the device digest, PID 1 and namespace identity. It refuses startup on conflicting authorization or leftover resources.
+Schedule a reboot with console access and your site's recovery procedure ready. After reconnecting, check the five installed services individually with `systemctl is-active`. They are `tproxy-gate`, `tproxy-network`, `tproxy-core`, `tproxy-boot` and `tproxy`. Read `journalctl -b -u tproxy-boot.service` for bootstrap authorization. Repeat the DNS, egress, UDP and application checks above to validate this boot. The installed program verifies the device digest, PID 1 and namespace identity. It refuses startup on conflicting authorization or leftover resources.
 
-To opt into event sampling, add `"logging": {"enabled": true}` when preparing the device. `tproxy-logs.service` records sampled host firewall verdict metadata and core error categories under `/var/lib/transparent-proxy/events`. Inspect the host and proxy status timestamps and check the service is active. A sample has limited coverage. For periodic egress checks, configure your own `audit.trace_url` and `audit.expected_exit_ip` and verify this boot's `/var/lib/transparent-proxy/audit.json` contains a fresh timestamp and `ok: true`.
+To opt into event sampling, add `"logging": {"enabled": true}` when preparing the device. A child of the capture supervisor records sampled host firewall verdict metadata and core error categories under `/var/lib/transparent-proxy/events`. Inspect the host and proxy status timestamps. For periodic egress checks, configure your own `audit.trace_url` and `audit.expected_exit_ip`.
+
+For each configured feature, inspect `dns-lease.json`, `dns-health.json`, `logging.json` or `audit.json` in `/var/lib/transparent-proxy`. Check that `generation` matches the current `tproxy observe` generation, `ok` is true, and `at` is fresh. DNS leases expire in seven seconds. The logger checks its workers every second. DNS health and egress audit run about once a minute. Confirm the redirect, DNS answers and egress with real traffic.
 
 ## Upgrade in place
 

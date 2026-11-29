@@ -90,7 +90,7 @@ def parser():
     result = SafeParser(prog="tproxy", parents=[common])
     commands = result.add_subparsers(dest="action", required=True)
     for name in ("doctor", "init", "render", "migrate-config", "maintenance", "up", "commit", "enable", "disable", "off",
-                 "upgrade", "uninstall"):
+                 "upgrade", "uninstall", "observe"):
         command = commands.add_parser(name, parents=[common])
         if name == "doctor":
             command.add_argument("--dependencies-only", action="store_true")
@@ -227,6 +227,10 @@ def main(argv=None):
         else:
             if prefix != Path("/") or path != Path("/") / DEFAULT_DEVICE:
                 raise ValueError("Live commands require the installed configuration")
+            if args.action == "observe":
+                from core.worker import run_worker
+                run_worker("observe")
+                return 0
             seconds = duration(args.trial) if args.action == "up" else None
             if seconds is not None:
                 print(f"Recovery: tproxy off. Automatic rollback in {seconds}s unless committed from a verified connection.",

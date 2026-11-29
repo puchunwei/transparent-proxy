@@ -10,6 +10,7 @@ import ipaddress
 import random
 import socket
 import struct
+import time
 
 LEASE_ELEMENT_SECONDS = 7
 LEASE_INTERVAL_SECONDS = 1
@@ -65,22 +66,33 @@ def decode_response(message, identifier):
 
 
 def dns_query(server, port, name, transport="udp", timeout=2.0):
+    deadline = time.monotonic() + timeout
+
+    def remaining():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("DNS query deadline")
+        return left
+
     identifier = random.randrange(1, 0x10000)
     query = encode_query(name, identifier)
     if transport == "udp":
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as stream:
-            stream.settimeout(timeout)
+            stream.settimeout(remaining())
             stream.sendto(query, (server, port))
             while True:
+                stream.settimeout(remaining())
                 data, peer = stream.recvfrom(4096)
                 if peer == (server, port):
                     return decode_response(data, identifier)
     if transport != "tcp":
         raise ValueError("Unknown DNS transport")
     with socket.create_connection((server, port), timeout=timeout) as stream:
+        stream.settimeout(remaining())
         stream.sendall(struct.pack("!H", len(query)) + query)
         header = b""
         while len(header) < 2:
+            stream.settimeout(remaining())
             chunk = stream.recv(2 - len(header))
             if not chunk:
                 raise ValueError("Truncated DNS response")
@@ -88,11 +100,23 @@ def dns_query(server, port, name, transport="udp", timeout=2.0):
         length, = struct.unpack("!H", header)
         data = b""
         while len(data) < length:
+            stream.settimeout(remaining())
             chunk = stream.recv(length - len(data))
             if not chunk:
                 raise ValueError("Truncated DNS response")
             data += chunk
     return decode_response(data, identifier)
+
+
+def bounded_queries(seconds):
+    deadline = time.monotonic() + seconds
+
+    def query(server, port, name, transport):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("DNS probe budget expired")
+        return dns_query(server, port, name, transport, timeout=min(left, 2))
+    return query
 
 
 def probe_ok(result, expect, pool):

@@ -136,13 +136,13 @@ class PublicCLI(unittest.TestCase):
 
     def test_reject_privileged_actions_for_staged_prefix(self):
         with tempfile.TemporaryDirectory() as tmp, patch("cli.operate") as op:
-            for action in ("up", "off", "commit"):
+            for action in ("up", "off", "commit", "observe"):
                 self.assertNotEqual(self.invoke(action, "--prefix", tmp)[0], 0)
             op.assert_not_called()
 
 
 class WorkerContract(unittest.TestCase):
-    def test_observation_reads_one_authorized_snapshot_and_redacts_identifiers(self):
+    def test_observation_reads_one_authorized_snapshot_and_generation(self):
         gate = Mock(identity={"boot_id": "boot"})
         record = {"boot": "boot", "phase": "committed", "capture": "private-token", "device": {}}
         rt = Mock()
@@ -153,10 +153,11 @@ class WorkerContract(unittest.TestCase):
                 patch.object(worker, "Trial") as trial, patch.object(worker, "Capture", return_value=rt), \
                 patch.object(worker, "safe_file"), contextlib.redirect_stdout(output):
             trial.live.return_value.read.return_value = record
-            worker.run_worker("observe")
+            self.assertEqual(cli.main(["observe"]), 0)
         context.assert_called_once_with(read_only=True)
         self.assertEqual(json.loads(output.getvalue()), {
-            "phase": "committed", "capture_active": True, "policy_present": True, "table_present": True})
+            "generation": "private-token", "phase": "committed", "capture_active": True,
+            "policy_present": True, "table_present": True})
         self.assertEqual(trial.live.return_value.read.call_count, 2)
         self.assertEqual([c[0] for c in rt.method_calls], ["status"])
 

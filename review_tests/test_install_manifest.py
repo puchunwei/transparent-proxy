@@ -292,10 +292,9 @@ class ManifestContract(unittest.TestCase):
             self.assertTrue(name.endswith((".py", ".service", ".timer", ".conf")))
             self.assertNotIn(name.split("/")[0], {"examples", "guard", "host", "policies", "reviews"})
         self.assertCountEqual([Path(name).name for name in inst.FILES.values() if name.endswith(".service")],
-                              ["tproxy.service", "tproxy-core.service", "tproxy-observe.service",
-                               "tproxy-gate.service", "tproxy-bootstrap.service", "tproxy-dns.service",
-                               "tproxy-dns-health.service", "tproxy-audit.service", "tproxy-network.service",
-                               "tproxy-boot.service", "tproxy-logs.service"])
+                              ["tproxy.service", "tproxy-core.service", "tproxy-gate.service",
+                               "tproxy-network.service", "tproxy-boot.service"])
+        self.assertFalse(any(name.endswith(".timer") for name in inst.FILES.values()))
         self.assertIn("systemd/docker.service.d/50-tproxy-gate.conf", inst.FILES.values())
 
     def directory_names(self):
@@ -316,8 +315,7 @@ class ManifestContract(unittest.TestCase):
         with patch.object(inst, "SOURCE", checkout):
             inst.install(self.prefix)
         library = "/usr/local/lib/transparent-proxy/"
-        expected = {"gate": "core/worker.py gate", "network": "core/worker.py network", "boot": "core/worker.py boot",
-                    "bootstrap": "core/worker.py bootstrap"}
+        expected = {"gate": "core/worker.py gate", "network": "core/worker.py network", "boot": "core/worker.py boot"}
         for unit, command in expected.items():
             with self.subTest(unit=unit):
                 parser = configparser.ConfigParser(interpolation=None)
@@ -325,6 +323,9 @@ class ManifestContract(unittest.TestCase):
                 argv = shlex.split(parser["Service"]["ExecStart"])
                 script, action = command.split()
                 self.assertEqual(argv, ["/usr/bin/python3", "-B", library + script, action])
+                if unit == "boot":
+                    self.assertEqual(shlex.split(parser["Service"]["ExecStartPre"]),
+                                     ["/usr/bin/python3", "-B", library + script, "bootstrap"])
                 self.assertTrue((self.prefix / argv[2].lstrip("/")).is_file())
                 # The gate's lock outlives the unit, as in the legacy deployment.
                 self.assertNotIn("ExecStop", parser["Service"])

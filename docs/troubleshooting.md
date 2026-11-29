@@ -12,9 +12,9 @@
 
 In the trial VM, `systemctl status tproxy.service tproxy-core.service` and `journalctl -u tproxy.service -u tproxy-core.service` provide lifecycle evidence. Redact local details before sharing diagnostics. If ownership cleanup fails, preserve the manifest and authorization ledger and compare the specific table, rule and route against the initial inventory. [Design](../DESIGN.md)
 
-During an authorized trial or committed run, `tproxy-observe.service` takes one
-read-only snapshot for the journal. The record contains the authorization
-phase and three booleans, `table_present`, `policy_present` and
+During an authorized trial or committed run, `tproxy observe` prints one
+read-only JSON snapshot. The record contains the authorization
+phase, capture generation and three booleans, `table_present`, `policy_present` and
 `capture_active`. The last field requires the live ownership token to match the
 current authorization. An authorization change during sampling discards the
 sample. Each kernel query has an eight-second timeout.
