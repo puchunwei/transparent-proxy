@@ -40,7 +40,7 @@ The default marks, listener ports and policy routing identifiers match the legac
 
 With `backend: xray`, `source_config` names the operator's Xray configuration. It must be a root-owned `0600` file; it holds node credentials and never enters the repository. The trial renders the runtime from it, adds the transparent listener and marks every outbound. A changed source or device withdraws capture.
 
-To switch the source without losing capture, set `policy_update_file`, run `tproxy maintenance --allow NEW_SOURCE_SHA256 --seconds 120`, replace the source and restart `tproxy-core.service` within the window. During the window capture stays and the lease keeps renewing while the core restarts; the egress gate keeps blocking native traffic. After it expires, the restarted core must be running the new source or capture is withdrawn.
+To switch the source during capture, set `policy_update_file` and run `tproxy maintenance --allow NEW_SOURCE_SHA256 --seconds 120`. Replace the source atomically and restart `tproxy-core.service` within the window. The core checks the capture transaction and requires the window to cover both the prepared source hash and the replacement hash. To roll back, restore the original source and restart the core while those hashes are still authorized. After the window closes, normal listener, source and local health checks govern the capture lease. Verify the real traffic paths after each restart.
 
 ## Durable startup, egress gate and Docker network
 

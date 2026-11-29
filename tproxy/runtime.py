@@ -81,7 +81,7 @@ class Runtime:
 
     @contextlib.contextmanager
     def lock(self, name='controller'):
-        if name not in ['controller','operator']:raise Error('Invalid lock scope')
+        if name not in ['controller','operator','backend']:raise Error('Invalid lock scope')
         self.directory()
         flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW
         fd = os.open(self.state/(name+'.lock'), flags, 0o600)

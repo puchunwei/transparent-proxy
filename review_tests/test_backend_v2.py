@@ -226,6 +226,42 @@ class Worker(unittest.TestCase):
         self.assertEqual([row["tag"] for row in runtime["outbounds"]], ["proxy", "direct"])
         self.assertIsNone(self.rt.drift())
 
+    def test_live_restart_uses_separate_lock_and_authorizes_both_sources(self):
+        self.rt.secure = False
+        self.rt.prepare_backend()
+        old = self.rt.signatures()["source"]
+        self.source.write_text(json.dumps(dict(SOURCE, log={"loglevel": "warning"})))
+        new = self.rt.signatures()["source"]
+        token = "a" * 32
+        record = {"phase": "committed", "capture": token, "boot": self.rt.identity["boot_id"]}
+        from unittest.mock import Mock
+        ledger = Mock()
+        ledger.read.return_value = record
+        ledger.current.return_value = True
+        with patch.object(self.rt, "status", return_value={"transaction": token, "capture_active": True}), self.rt.lock():
+            for value in (None, policy.record(new, new, 60)):
+                with patch("core.policy.read", return_value=value), self.assertRaises(Error):
+                    worker.open_backend(self.rt, ledger, record)
+                self.assertEqual(json.loads(self.rt.meta.read_text())["signatures"]["source"], old)
+            with patch("core.policy.read", return_value=policy.record(old, new, 60)):
+                with os.fdopen(worker.open_backend(self.rt, ledger, record)) as stream:
+                    self.assertIn("outbounds", json.load(stream))
+            self.assertEqual(json.loads(self.rt.meta.read_text())["signatures"]["source"], new)
+
+    def test_backend_rechecks_capture_ledger_before_publishing(self):
+        from unittest.mock import Mock
+        self.rt.secure = False
+        self.rt.prepare_backend()
+        old = self.rt.meta.read_bytes()
+        token = "a" * 32
+        record = {"phase": "committed", "capture": token, "boot": self.rt.identity["boot_id"]}
+        ledger = Mock()
+        ledger.current.return_value = True
+        ledger.read.side_effect = [record, dict(record, capture="b" * 32)]
+        with patch.object(self.rt, "status", return_value={"transaction": token, "capture_active": True}), self.assertRaises(Error):
+            worker.open_backend(self.rt, ledger, record)
+        self.assertEqual(self.rt.meta.read_bytes(), old)
+
     def test_source_change_needs_a_valid_maintenance_record(self):
         self.rt.prepare_backend()
         old = hashlib.sha256(self.source.read_bytes()).hexdigest()
@@ -240,6 +276,15 @@ class Worker(unittest.TestCase):
         self.device_path.write_text(json.dumps(dict(self.device, capture={"lease_seconds": 30})))
         with patch("core.policy.read", return_value=record), self.assertRaisesRegex(Error, "changed"):
             self.rt.drift()
+
+    def test_window_covers_a_core_restart_before_and_after_source_registration(self):
+        self.rt.prepare_backend()
+        signature = self.rt.signatures()["source"]
+        record = policy.record(signature, signature, 60)
+        with patch("core.policy.read", return_value=record):
+            self.assertEqual(self.rt.drift(), record["transaction"])
+        with patch("core.policy.read", side_effect=ValueError("Expired or unbounded policy maintenance")):
+            self.assertIsNone(self.rt.drift())
 
     def test_core_runs_as_the_exempted_identity_with_minimal_capabilities(self):
         argv, env = worker.core_command(self.rt, "/usr/local/bin/xray")

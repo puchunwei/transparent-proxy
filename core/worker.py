@@ -86,12 +86,17 @@ class Capture(Runtime):
         """None while the approved configuration runs; a transaction name during maintenance."""
         from core import policy
         current, approved = self.signatures(), json.loads(self.meta.read_text())["signatures"]
+        if current["device"] == approved["device"] and "policy_update_file" in self.device:
+            try:
+                record = policy.read(self.device["policy_update_file"], current["source"])
+            except ValueError:
+                if current != approved:
+                    raise
+                record = None
+            if record is not None and approved["source"] in record["source_hashes"]:
+                return record["transaction"]
         if current == approved:
             return None
-        if current["device"] == approved["device"] and "policy_update_file" in self.device:
-            record = policy.read(self.device["policy_update_file"], current["source"])
-            if record is not None:
-                return record["transaction"]
         raise Error("Source or device configuration changed; capture will be removed")
 
     def resolved_exclusions(self):
@@ -149,14 +154,27 @@ class Capture(Runtime):
         output = {flag: self.cmd("ss", "-H", flag, "sport", "=", ":" + str(port)).stdout for flag in ("-lnt", "-lnu")}
         return all(f"127.0.0.1:{port} " in text for text in output.values())
 
-    def prepare_backend(self):
+    def prepare_backend(self, validate=None):
         from platforms.linux.controller import render_config
-        if supported(json.loads(self.path.read_bytes())) != self.device:
+        safe_file(self.path, private=True)
+        device_bytes = self.path.read_bytes()
+        if supported(json.loads(device_bytes)) != self.device:
             raise Error("Configuration changed since trial authorization")
-        signatures = self.signatures()
-        atomic(self.state / "runtime.json", render_config(self.source(), self.device))
+        signatures = {"device": hashlib.sha256(device_bytes).hexdigest()}
+        if self.device["backend"] == "xray":
+            raw = self.source_bytes()
+            signatures["source"] = hashlib.sha256(raw).hexdigest()
+            source = json.loads(raw)
+        else:
+            source = direct_source()
+        if validate:
+            validate(signatures)
+        rendered = render_config(source, self.device)
         if self.signatures() != signatures:
             raise Error("Configuration changed while rendering")
+        if validate:
+            validate(signatures)
+        atomic(self.state / "runtime.json", rendered)
         atomic(self.meta, {"signatures": signatures})
 
     prepare_direct = prepare_backend
@@ -259,6 +277,42 @@ class System:
                 raise Error("Services still active")
         with self.rt.lock():
             self.rt.cleanup()
+
+
+def open_backend(rt, ledger, record):
+    """Serialize rendered inputs independently from ownership of live capture rules."""
+    from core import policy
+    capture = record["capture"]
+    transaction = None
+
+    def validate(signatures):
+        nonlocal transaction
+        if (ledger.read() != record or not ledger.current(record)
+                or record["phase"] not in ("trial", "committed")
+                or record["phase"] == "trial" and time.monotonic() >= record["deadline"]):
+            raise Error("Backend authorization changed")
+        if capture is None:
+            if record["phase"] != "trial" or rt.owner.exists():
+                raise Error("Initial backend needs a new trial")
+            return
+        status = rt.status()
+        if not status["capture_active"] or status["transaction"] != capture:
+            raise Error("Backend authorization no longer owns capture")
+        approved = json.loads(rt.meta.read_bytes())["signatures"]
+        path = rt.device.get("policy_update_file")
+        if not path or approved.get("device") != signatures["device"] or "source" not in signatures:
+            raise Error("Live backend restart requires a source maintenance window")
+        window = policy.read(path, signatures["source"])
+        if (window is None or approved.get("source") not in window["source_hashes"]
+                or transaction is not None and window != transaction):
+            raise Error("Source transition not authorized")
+        transaction = window
+
+    # Only the initial launch may acquire the network lock. The live supervisor
+    # keeps it until cleanup; a replacement core never owns the network rules.
+    with rt.lock("backend"), (rt.lock() if capture is None else contextlib.nullcontext()):
+        rt.prepare_backend(validate)
+        return os.open(rt.state / "runtime.json", os.O_RDONLY | os.O_NOFOLLOW)
 
 
 def backend_binary():
@@ -448,11 +502,9 @@ def run_worker(action):
                           "policy_present": bool(sample["policy_present"]),
                           "capture_active": bool(sample["capture_active"] and sample["transaction"] == record["capture"])}))
     elif action == "backend":
-        with rt.lock():
-            rt.prepare_backend()
         argv, env = core_command(rt, backend_binary())
         # The runtime file stays root-only; the reduced-privilege core reads it from stdin.
-        descriptor = os.open(rt.state / "runtime.json", os.O_RDONLY | os.O_NOFOLLOW)
+        descriptor = open_backend(rt, ledger, record)
         os.dup2(descriptor, 0)
         os.close(descriptor)
         os.execve(argv[0], argv, env)
