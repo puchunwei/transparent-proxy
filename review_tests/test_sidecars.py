@@ -140,6 +140,7 @@ class Sidecars(unittest.TestCase):
 
     def test_stop_post_removes_only_exact_generation_observer(self):
         from core.observe import events
+        from core import worker
         token = self.owner["token"]
         self.assertIn("chain generation_" + token, events.rules(True, token))
         base = [{"chain": {"name": events.OWNER}}, {"chain": {"name": "generation_" + token}}]
@@ -147,6 +148,15 @@ class Sidecars(unittest.TestCase):
             self.assertTrue(events.owned(token))
             with self.assertRaisesRegex(RuntimeError, "foreign"):
                 events.owned("b" * 32)
+        # A foreign observation table must not prevent withdrawal of owned traffic routing.
+        rt = object.__new__(worker.Capture)
+        rt.owner, rt.identity, rt.device = self.rt.owner, self.rt.identity, {"logging": {"enabled": True}}
+        rt.divert = lambda: None
+        with patch.object(events, "remove_generation", side_effect=RuntimeError("foreign")), \
+                patch("tproxy.runtime.Runtime.cleanup") as routes:
+            with self.assertRaisesRegex(RuntimeError, "foreign"):
+                rt.cleanup()
+            routes.assert_called_once()
 
     def test_selection_matches_optional_profile(self):
         self.rt.device = {}

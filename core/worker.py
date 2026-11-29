@@ -122,11 +122,19 @@ class Capture(Runtime):
         super().apply(scope, uid)
 
     def cleanup(self):
+        generation = None
         if self.device.get("logging", {}).get("enabled") and self.owner.exists():
-            from core.observe.events import remove_generation
             owner = json.loads(self.owner.read_bytes())
             if all(owner.get(k) == v for k, v in self.identity.items()):
-                remove_generation(owner["token"])
+                generation = owner["token"]
+        elif self.device.get("logging", {}).get("enabled"):
+            # ExecStopPost can retry observer cleanup after the capture resources were withdrawn.
+            try:
+                status = json.loads((self.state / "logging.json").read_bytes())
+            except FileNotFoundError:
+                status = {}
+            if all(status.get(k) == v for k, v in self.identity.items()):
+                generation = status.get("generation")
         # The DNS table shares the capture transaction's owner token and is removed first.
         divert = self.divert()
         if divert:
@@ -142,6 +150,9 @@ class Capture(Runtime):
                 elif "dns" in self.device:
                     raise Error("nft table owner mismatch; refusing deletion")
         super().cleanup()
+        if generation is not None:
+            from core.observe.events import remove_generation
+            remove_generation(generation)
 
     def dns_leased(self, owner):
         divert = self.divert(timeout=1)

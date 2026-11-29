@@ -29,7 +29,7 @@ class Sidecar:
 
     def result(self, ok, message=None, **details):
         atomic(self.rt.state / (self.name + ".json"),
-               dict(details, at=time.time(), ok=ok, generation=self.owner["token"]))
+               dict(details, at=time.time(), ok=ok, generation=self.owner["token"], **self.rt.identity))
         if message and self.previous != message:
             self.log(message, flush=True)
         self.previous = message
