@@ -13,6 +13,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - name: System tools the runtime resolves
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq nftables iproute2 curl
       - name: Public suites
         run: |
           umask 0022

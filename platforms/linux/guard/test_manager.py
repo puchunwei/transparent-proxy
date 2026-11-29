@@ -361,11 +361,14 @@ class SystemTests(unittest.TestCase):
 
     def test_distro_python_exception_requires_exact_path_and_pinned_sha256(self):
         settings = {"worker_python": "/usr/bin/python3.11", "trusted_system_python_sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"}
-        with patch.object(Path, "read_bytes", return_value=b"hello"):
+        # The interpreter need not exist on the test machine: its file state is synthetic.
+        regular = os.stat_result((stat.S_IFREG | 0o755,) + (0,) * 9)
+        with patch.object(manager.os, "lstat", return_value=regular), \
+                patch.object(Path, "read_bytes", return_value=b"hello"):
             manager.trusted_python(settings)
-        settings["trusted_system_python_sha256"] = "0" * 64
-        with patch.object(Path, "read_bytes", return_value=b"hello"), self.assertRaises(manager.GuardError):
-            manager.trusted_python(settings)
+            settings["trusted_system_python_sha256"] = "0" * 64
+            with self.assertRaises(manager.GuardError):
+                manager.trusted_python(settings)
         settings["worker_python"] = "/fixture/untrusted/python3.11"
         with patch.object(manager, "trusted_path", side_effect=manager.GuardError("unsafe-path")), self.assertRaises(manager.GuardError):
             manager.trusted_python(settings)

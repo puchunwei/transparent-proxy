@@ -25,6 +25,8 @@ jobs:
           case "$version" in *-*) pre=true ;; *) pre=false ;; esac
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "prerelease=$pre" >> "$GITHUB_OUTPUT"
+      - name: System tools the runtime resolves
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq nftables iproute2 curl
       - name: Public suites
         run: |
           umask 0022

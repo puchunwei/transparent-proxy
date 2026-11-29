@@ -19,7 +19,9 @@ class RuntimeTest(unittest.TestCase):
         root=pathlib.Path(self.temp.name);self.config_path=root/'config.json';self.config_path.write_text('{}')
         source=root/'source.json';source.write_text('{}')
         c=validate({'state_dir':str(root/'state'),'source_config':str(source)})
-        self.rt=Runtime(c,self.config_path,secure=False);self.rt.directory()
+        # Commands are replaced below; synthetic paths keep the test independent of installed tools.
+        tools={n:'/fixture/bin/'+n for n in ['nft','ip','ss','curl','systemctl','systemd-run']}
+        self.rt=Runtime(c,self.config_path,secure=False,commands=tools);self.rt.directory()
         atomic(self.rt.meta,{'signatures':self.rt.signatures(),'bypass_networks':['127.0.0.0/8']})
         self.net={'nft':None,'rules':[],'routes':[]};self.fail=None
         self.rt.nft=lambda:copy.deepcopy(self.net['nft'])
@@ -114,7 +116,7 @@ class RuntimeTest(unittest.TestCase):
 
     def test_lock_prevents_concurrent_controller(self):
         with self.rt.lock():
-            other=Runtime(self.rt.c,self.config_path,secure=False)
+            other=Runtime(self.rt.c,self.config_path,secure=False,commands=self.rt.bin)
             with self.assertRaisesRegex(Error,'Another controller'):
                 with other.lock():pass
 
