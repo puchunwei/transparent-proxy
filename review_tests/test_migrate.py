@@ -23,7 +23,7 @@ LEGACY = {
                     "plain": True, "port": 29753, "search_suffixes": ["example.test"], "source": "192.0.2.53"},
     "native_public_udp_baseline": {"reason": "synthetic", "required": False, "status": "unavailable"},
     "policy_dns": {"bootstrap_domains": ["domain:localhost"], "internal_servers": ["10.23.0.53"],
-                   "public_server": "192.0.2.1"},
+                   "public_server": "1.1.1.1"},
     "policy_update_file": "/opt/tproxy/policy-update.json", "preserve_source_inbounds": True,
     "proxy_label": "synthetic upstream", "public_probe_mode": "observe",
     "public_probe_url": "https://example.com/trace", "socks_address": None, "socks_port": 10808,
@@ -66,12 +66,18 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(draft["checks"], {"local": ["http://127.0.0.1:9000/health"],
                                            "public": ["https://example.com/trace"]})
         self.assertEqual(draft["expect"], {"hostname": "workstation.example.test"})
-        self.assertFalse({"dns", "gateway"} & set(draft))
+        self.assertNotIn("gateway", draft)
+        self.assertEqual(draft["dns"], {
+            "internal_resolvers": ["10.23.0.53"], "lease_resolvers": ["10.23.0.53"], "port": 29753,
+            "mode": "fake", "fallback": "direct", "public_resolver": "1.1.1.1",
+            "local_domains": ["domain:example.test"], "bootstrap_domains": ["domain:localhost"],
+            "sources": ["192.0.2.53"], "lease_probes": [], "health_probes": [],
+            "fake_pool": "198.19.0.0/16", "search_suffixes": ["example.test"]})
         self.assertNotIn("management.example.test", json.dumps(draft))
 
     def test_deferred_keys_name_the_capability_area_they_need(self):
         report = statuses(migrate_v1(LEGACY))
-        expected = {"managed_dns": "dns", "policy_dns": "dns", "expected_exit_ip": "audit",
+        expected = {"expected_exit_ip": "audit",
                     "native_public_udp_baseline": "audit", "policy_update_file": "policy-maintenance",
                     "bypass_hosts": "capture-exclusions", "socks_port": "explicit-listeners",
                     "socks_address": "explicit-listeners", "preserve_source_inbounds": "explicit-listeners"}
@@ -81,6 +87,23 @@ class MigrationTests(unittest.TestCase):
         for key in ("base_dir", "state_dir", "owner_user", "xray_binary", "asset_dir"):
             self.assertEqual(report[key]["status"], "layout")
         self.assertEqual(report["proxy_label"]["status"], "informational")
+
+    def test_unified_plain_dns_maps_jointly_and_other_forms_are_unsupported(self):
+        report = statuses(migrate_v1(LEGACY))
+        for key in ("managed_dns", "policy_dns"):
+            self.assertEqual((report[key]["status"], report[key]["target"]), ("mapped", "dns"))
+        split = dict(LEGACY, managed_dns={k: v for k, v in LEGACY["managed_dns"].items()
+                                          if k not in ("fake_pool", "search_suffixes")})
+        self.assertEqual(migrate_v1(split)["device"]["dns"]["mode"], "split")
+        variants = (dict(LEGACY, managed_dns=dict(LEGACY["managed_dns"], legacy_compat=True)),
+                    dict(LEGACY, managed_dns=dict(LEGACY["managed_dns"], native_pool="198.18.45.0/24")),
+                    dict(LEGACY, policy_dns=dict(LEGACY["policy_dns"], public_server="192.0.2.1")),
+                    {k: v for k, v in LEGACY.items() if k != "policy_dns"})
+        for device in variants:
+            with self.subTest(device=sorted(device)):
+                result = migrate_v1(device)
+                self.assertEqual(statuses(result)["managed_dns"]["status"], "unsupported")
+                self.assertNotIn("dns", result["device"])
 
     def test_public_probe_rollback_is_not_reported_as_equivalent(self):
         self.assertEqual(statuses(migrate_v1(LEGACY))["public_probe_mode"]["status"], "equivalent")

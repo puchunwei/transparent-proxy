@@ -477,6 +477,98 @@ def apply_managed(runtime, selectors, config, managed, settings, proxy_tag):
     ] + legacy_routes[1:] + runtime['routing']['rules']
 
 
+V2_DNS_IN, V2_DNS_OUT, V2_QUERY, V2_DENY = 'tproxy-dns', 'tproxy-dns-out', 'tproxy-dns-query', 'tproxy-deny'
+V2_RESERVED = {V2_DNS_IN, V2_DNS_OUT, V2_QUERY, V2_DENY, 'tproxy-divert'}
+
+
+def v2_selectors(runtime, dns):
+    """Direct-routing domains, bootstrap names and outbound peers, as in the unified host DNS."""
+    selectors = []
+    for rule in runtime.get('routing', {}).get('rules', []):
+        if not isinstance(rule, dict):
+            raise ValueError('Invalid routing rule')
+        if rule.get('outboundTag') != 'direct' or not rule.get('domain'):
+            continue
+        if set(rule) - {'type', 'domain', 'outboundTag'}:
+            raise ValueError('Direct DNS selectors require unconditional domain rules')
+        if not isinstance(rule['domain'], list) or any(not valid_exact_selector(v) for v in rule['domain']):
+            raise ValueError('Unsupported direct DNS domain selectors')
+        selectors.extend(rule['domain'])
+    selectors.extend(dns['bootstrap_domains'])
+    for outbound in runtime['outbounds']:
+        settings = outbound.get('settings', {})
+        peers = settings.get('vnext', []) + settings.get('servers', [])
+        if settings.get('address'):
+            peers = peers + [{'address': settings['address']}]
+        for peer in peers:
+            address = peer.get('address')
+            if not address:
+                continue
+            try:
+                ipaddress.ip_address(address)
+            except ValueError:
+                selector = 'full:' + address.lower().rstrip('.')
+                if not valid_exact_selector(selector):
+                    raise ValueError('Invalid upstream bootstrap domain')
+                selectors.append(selector)
+    return list(dict.fromkeys(selectors))
+
+
+def apply_v2_resolver(runtime, device, proxy_tag):
+    """Split or FakeDNS host resolver: the unified host DNS with operator-supplied values."""
+    dns, capture = device['dns'], device['capture']
+    internal, public = dns['internal_resolvers'], dns['public_resolver']
+    selectors = v2_selectors(runtime, dns)
+    nodes = [s for s in selectors if s.startswith('full:') and node_selector(runtime, s)]
+    hosts = copy.deepcopy(runtime.get('dns', {}).get('hosts', {}))
+    if not isinstance(hosts, dict):
+        raise ValueError('Invalid source DNS hosts')
+    for name in SHORT_NAMES:
+        destination = 'kubernetes.default.svc.cluster.local'
+        for key in (name, 'full:' + name):
+            if key in hosts and hosts.pop(key) not in (destination, [destination]):
+                raise ValueError('Source DNS hosts conflict with managed mapping')
+        hosts[name] = destination
+    public_doh = {'address': 'https://' + public + '/dns-query', 'expectedIPs': ['geoip:!private']}
+    names = list(dict.fromkeys(selectors + dns['local_domains'] + ['regexp:^[^.]+$']))
+    runtime['dns'] = {
+        'tag': V2_QUERY, 'queryStrategy': 'UseIPv4', 'disableCache': True, 'disableFallbackIfMatch': True,
+        'hosts': hosts,
+        'servers': [{'address': address, 'domains': names, 'skipFallback': True} for address in internal] + [public_doh],
+    }
+    runtime['inbounds'].append({'tag': V2_DNS_IN, 'listen': '127.0.0.1', 'port': dns['port'],
+                                'protocol': 'dokodemo-door',
+                                'settings': {'address': internal[0], 'port': 53, 'network': 'tcp,udp'}})
+    runtime['outbounds'].append({
+        'tag': V2_DNS_OUT, 'protocol': 'dns',
+        'settings': {'address': internal[0], 'port': 53,
+                     'rules': [{'qType': '1,28', 'action': 'hijack'}, {'action': 'direct'}]},
+        'streamSettings': {'sockopt': {'mark': int(capture['tproxy_mark'], 16)}}})
+    rules = [
+        {'type': 'field', 'inboundTag': [V2_DNS_IN], 'source': ['127.0.0.1'] + dns['sources'], 'outboundTag': V2_DNS_OUT},
+        {'type': 'field', 'inboundTag': [V2_DNS_IN], 'outboundTag': V2_DENY},
+        {'type': 'field', 'inboundTag': [V2_QUERY], 'ip': internal, 'port': '53', 'outboundTag': 'direct'},
+        {'type': 'field', 'inboundTag': [V2_QUERY], 'ip': [public], 'port': 443, 'outboundTag': proxy_tag},
+        {'type': 'field', 'inboundTag': [V2_QUERY], 'outboundTag': V2_DENY},
+    ]
+    if dns['mode'] == 'fake':
+        # Every routed name gets a pool address so the core always recovers the name.
+        # Real answers remain for names reached before or without the core.
+        real = list(dict.fromkeys(dns['bootstrap_domains'] + dns['local_domains'] + ['regexp:^[^.]+$'] + nodes
+                                  + search_expansion_selectors(dns['search_suffixes'])))
+        whitelist = [s for s in selectors if s not in real]
+        pool = dns['fake_pool']
+        runtime['fakedns'] = {'ipPool': pool, 'poolSize': ipaddress.IPv4Network(pool).num_addresses - 2}
+        runtime['dns']['servers'] = (
+            [{'address': address, 'domains': real, 'skipFallback': True, 'finalQuery': True} for address in internal]
+            + ([{'address': address, 'domains': whitelist, 'expectedIPs': ['geoip:private'], 'skipFallback': True}
+                for address in internal] if whitelist else [])
+            + [{'address': 'fakedns', 'domains': ['regexp:.*'], 'skipFallback': True}, public_doh])
+        # A pool address the core cannot map (stale client cache) must not leave directly.
+        rules.append({'type': 'field', 'ip': [pool], 'outboundTag': V2_DENY})
+    return rules
+
+
 def apply_v2(runtime, device):
     """Bind each optional redirected listener to its operator-approved IPv4 endpoints."""
     if "dns" not in device and "gateway" not in device:
@@ -484,11 +576,23 @@ def apply_v2(runtime, device):
     direct = [out for out in runtime["outbounds"] if out.get("tag") == "direct"]
     if len(direct) != 1 or direct[0].get("protocol") != "freedom":
         raise ValueError("V2 diversion requires an existing direct freedom outbound")
-    if any(out.get("tag") == "tproxy-deny" for out in runtime["outbounds"]):
-        raise ValueError("Reserved outbound tag")
+    for name in ("inbounds", "outbounds"):
+        if any(row.get("tag") in V2_RESERVED for row in runtime.get(name, []) if isinstance(row, dict)):
+            raise ValueError("Reserved outbound tag")
+    for rule in runtime.get("routing", {}).get("rules", []):
+        if isinstance(rule, dict) and V2_RESERVED & {rule.get("outboundTag"), *rule.get("inboundTag", [])}:
+            raise ValueError("Reserved routing reference")
+    resolver = "dns" in device and device["dns"]["mode"] != "relay"
+    if resolver:
+        first = runtime["outbounds"][0]
+        if device["backend"] == "xray" and (first.get("protocol") in ("freedom", "blackhole", "dns") or not first.get("tag")):
+            raise ValueError("DNS needs an explicit default proxy outbound")
+        proxy_tag = first["tag"]
     runtime["outbounds"].append({"tag": "tproxy-deny", "protocol": "blackhole", "settings": {}})
     routes = []
-    if "dns" in device:
+    if resolver:
+        routes.extend(apply_v2_resolver(runtime, device, proxy_tag))
+    elif "dns" in device:
         dns = device["dns"]
         # followRedirect obtains the originally authorized destination for each packet.
         runtime["inbounds"].append({

@@ -21,8 +21,6 @@ INFORMATIONAL = {
     "proxy_label": "Descriptive label without runtime behavior.",
 }
 DEFERRED = {
-    "managed_dns": ("dns", "Host DNS capture and FakeDNS are not in the public runtime yet."),
-    "policy_dns": ("dns", "Split DNS resolution is rendered offline only; live DNS capture is not available yet."),
     "expected_exit_ip": ("audit", "Egress address auditing is not in the public runtime yet."),
     "native_public_udp_baseline": ("audit", "Baseline auditing is not in the public runtime yet."),
     "policy_update_file": ("policy-maintenance", "Policy maintenance transactions are not in the public runtime yet."),
@@ -31,6 +29,35 @@ DEFERRED = {
     "socks_address": ("explicit-listeners", "Explicit SOCKS and HTTP listeners are not rendered for v2 yet."),
     "preserve_source_inbounds": ("explicit-listeners", "Explicit SOCKS and HTTP listeners are not rendered for v2 yet."),
 }
+# The unified plain host DNS is the only legacy DNS form with a v2 equivalent.
+MANAGED_PLAIN = {"port", "source", "local_domains", "plain", "legacy_compat", "fake_pool", "search_suffixes"}
+POLICY_KEYS = {"internal_servers", "public_server", "bootstrap_domains"}
+# Legacy listener settings are inert once the legacy compatibility listener is retired.
+POLICY_INERT = {"port", "listen_addresses"}
+
+
+def legacy_dns(device):
+    """Return (v2 dns section or None, note) for managed_dns + policy_dns."""
+    managed, policy = device.get("managed_dns"), device.get("policy_dns")
+    if not isinstance(managed, dict) or not isinstance(policy, dict):
+        return None, "Needs both managed_dns and policy_dns in the unified plain form."
+    if (managed.get("plain") is not True or managed.get("legacy_compat") is not False
+            or set(managed) - MANAGED_PLAIN or set(policy) - POLICY_KEYS - POLICY_INERT):
+        return None, "Only the unified plain host DNS (optionally with a FakeDNS pool) has a v2 equivalent."
+    dns = {"internal_resolvers": policy.get("internal_servers"), "lease_resolvers": policy.get("internal_servers"),
+           "port": managed.get("port"), "mode": "fake" if "fake_pool" in managed else "split",
+           # The legacy lease expiry sends system DNS straight to the platform resolver.
+           "fallback": "direct", "public_resolver": policy.get("public_server"),
+           "local_domains": managed.get("local_domains"), "bootstrap_domains": policy.get("bootstrap_domains", []),
+           "sources": [managed.get("source")]}
+    if "fake_pool" in managed:
+        dns.update(fake_pool=managed["fake_pool"], search_suffixes=managed.get("search_suffixes", []))
+    try:
+        validate_v2({"schema_version": 2, "backend": "direct", "dns": dns})
+    except (ValueError, TypeError, KeyError) as error:
+        return None, f"The values cannot be expressed in v2 ({error})."
+    return dns, ("Converted to dns mode " + dns["mode"] + " with fallback direct. The lease uses built-in checks; "
+                 "add dns.lease_probes for site-specific expectations. Split and fake modes need Xray geo assets.")
 
 
 def _entry(key, status, target=None, area=None, note=""):
@@ -54,6 +81,7 @@ def migrate_v1(device):
     draft = {"schema_version": 2, "backend": "direct"}
     checks = {}
     report = []
+    dns, dns_note = legacy_dns(device) if {"managed_dns", "policy_dns"} & set(device) else (None, "")
     for key in sorted(device):
         value = device[key]
         if key == "schema_version":
@@ -99,6 +127,11 @@ def migrate_v1(device):
                                      note="Trial start is refused on a host with a different name."))
             else:
                 report.append(_entry(key, "unsupported", note="Not a valid host name."))
+        elif key in ("managed_dns", "policy_dns"):
+            if dns is None:
+                report.append(_entry(key, "unsupported", note=dns_note))
+            else:
+                report.append(_entry(key, "mapped", "dns", note=dns_note))
         elif key in LAYOUT:
             report.append(_entry(key, "layout", note=LAYOUT[key]))
         elif key in INFORMATIONAL:
@@ -108,6 +141,8 @@ def migrate_v1(device):
             report.append(_entry(key, "deferred", area=area, note=note))
         else:
             report.append(_entry(key, "unknown", note="Not recognized; review it before relying on the draft."))
+    if dns is not None:
+        draft["dns"] = dns
     if checks:
         draft["checks"] = checks
     draft = validate_v2(draft)

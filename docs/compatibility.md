@@ -2,7 +2,7 @@
 
 This checkout targets Linux IPv4. The macOS implementation is planned.
 
-On 2026-11-29 with Python 3.11.13, the public suites passed 251 base and adapter tests, 27 compatibility tests and 73 public review tests (351 total, zero skips, exit code 0 per run) under umask `0002` and `0022`, and again with the private wordlist under `0002`. After the temporary-prefix install, initialization, ordinary uninstall and purge, the prefix contained 0 files, 0 symbolic links and 0 directories. The installed CLI ran `migrate-config`.
+On 2026-11-29 with Python 3.11.13, the public suites passed 251 base and adapter tests, 27 compatibility tests and 79 public review tests (357 total, zero skips, exit code 0 per run) under umask `0002` and `0022`, and again with the private wordlist under `0002`. After the temporary-prefix install, initialization, ordinary uninstall and purge, the prefix contained 0 files, 0 symbolic links and 0 directories. The installed CLI ran `migrate-config`.
 
 | Check | Evidence and scope |
 | --- | --- |

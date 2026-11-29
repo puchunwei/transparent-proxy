@@ -72,6 +72,7 @@ platforms/linux/test_watchdog.py
 policies/policy.example.json
 pyproject.toml
 review_tests/test_cli.py
+review_tests/test_dns_v2.py
 review_tests/test_install_manifest.py
 review_tests/test_migrate.py
 review_tests/test_public_tree.py

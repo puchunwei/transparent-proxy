@@ -75,8 +75,9 @@ def render_v2(device):
         match = 'ip daddr @authorized_resolvers ip daddr @healthy_resolver meta l4proto { tcp, udp } th dport 53'
         premark.append(f'{match} ct mark set {capture["dns_ct_mark"]} meta mark set {capture["tproxy_mark"]}')
         divert.append(f'ct mark {capture["dns_ct_mark"]} {match} dnat to 127.0.0.1:{dns["port"]}')
-        # An expired lease must not send an authorized DNS packet directly.
-        guard.append('ip daddr @authorized_resolvers meta l4proto { tcp, udp } th dport 53 drop')
+        if dns["fallback"] == "drop":
+            # An expired lease must not send an authorized DNS packet directly.
+            guard.append('ip daddr @authorized_resolvers meta l4proto { tcp, udp } th dport 53 drop')
     if gateway:
         endpoints = ', '.join(f'{e["address"]} . {e["port"]}' for e in gateway["destinations"])
         sets.append('set gateway_endpoints { type ipv4_addr . inet_service; elements = { ' + endpoints + ' }; }')

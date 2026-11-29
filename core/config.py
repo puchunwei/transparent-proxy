@@ -25,6 +25,20 @@ PRIVATE = tuple(ipaddress.IPv4Network(net) for net in ("10.0.0.0/8", "172.16.0.0
 # public failures are observed only.
 CHECK_LIMITS = {"local": 8, "public": 4}
 HOSTNAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?\Z")
+# DNS modes: relay forwards queries unchanged to the authorized resolver; split answers
+# internal names from it and the rest through a public DoH resolver; fake additionally
+# hands out pool addresses so the core can always recover the requested name.
+DNS_MODES = ("relay", "split", "fake")
+# What happens to an authorized DNS query while the core's DNS lease is expired:
+# drop (fail closed) or direct to the original resolver (system DNS keeps working).
+DNS_FALLBACKS = ("drop", "direct")
+DNS_RELAY_FIELDS = {"internal_resolvers", "lease_resolvers", "port", "mode", "fallback"}
+DNS_SPLIT_FIELDS = DNS_RELAY_FIELDS | {"public_resolver", "local_domains", "bootstrap_domains", "sources",
+                                       "lease_probes", "health_probes"}
+DNS_FAKE_FIELDS = DNS_SPLIT_FIELDS | {"fake_pool", "search_suffixes"}
+SELECTOR = re.compile(r"(?:domain|full):[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?\Z")
+LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
+FAKE_RANGE = ipaddress.IPv4Network("198.18.0.0/15")
 
 
 def minimal_device():
@@ -89,6 +103,87 @@ def check_urls(values, kind):
     return list(values)
 
 
+def selector_list(values, minimum, maximum=4096):
+    if (not isinstance(values, list) or not minimum <= len(values) <= maximum
+            or any(not isinstance(value, str) or not SELECTOR.match(value) for value in values)):
+        raise ValueError("DNS domains must be domain: or full: selectors")
+    return list(dict.fromkeys(values))
+
+
+def domain_name(value):
+    if (not isinstance(value, str) or len(value) > 253 or "." not in value or value.rsplit(".", 1)[-1].isdigit()
+            or any(not LABEL.match(label) for label in value.split("."))):
+        raise ValueError("Invalid DNS name")
+    return value
+
+
+def dns_probes(values, mode):
+    if not isinstance(values, list) or len(values) > 8:
+        raise ValueError("Configure at most eight DNS probes")
+    probes = []
+    for row in values:
+        fields(row, {"name", "transport", "expect"}, {"name", "expect"})
+        transport = row.get("transport", "udp")
+        if transport not in ("udp", "tcp"):
+            raise ValueError("DNS probe transport must be udp or tcp")
+        expect = row["expect"]
+        if expect == "fake":
+            if mode != "fake":
+                raise ValueError("Only fake mode can expect pool addresses")
+        else:
+            if not isinstance(expect, str):
+                raise ValueError("DNS probe expectation must be fake or an IPv4 network")
+            expect = str(ipaddress.IPv4Network(expect))
+        probes.append({"name": domain_name(row["name"]), "transport": transport, "expect": expect})
+    return probes
+
+
+def dns_section(dns):
+    mode = dns.get("mode", "relay") if isinstance(dns, dict) else None
+    if mode not in DNS_MODES:
+        raise ValueError("Unknown DNS mode")
+    allowed = {"relay": DNS_RELAY_FIELDS, "split": DNS_SPLIT_FIELDS, "fake": DNS_FAKE_FIELDS}[mode]
+    required = {"internal_resolvers", "lease_resolvers"} | (
+        set() if mode == "relay" else {"public_resolver", "local_domains"}) | ({"fake_pool"} if mode == "fake" else set())
+    fields(dns, allowed, required)
+    addresses = resolver_list(dns["internal_resolvers"])
+    lease = resolver_list(dns["lease_resolvers"])
+    if set(addresses) != set(lease):
+        raise ValueError("Resolver candidates must match the lease allowlist")
+    fallback = dns.get("fallback", "drop")
+    if fallback not in DNS_FALLBACKS:
+        raise ValueError("DNS fallback must be drop or direct")
+    result = {"internal_resolvers": addresses, "lease_resolvers": lease,
+              "port": number(dns.get("port", DNS_PORT), 1, 65535), "mode": mode, "fallback": fallback}
+    if mode == "relay":
+        return result
+    public = dns["public_resolver"]
+    if not isinstance(public, str) or not ipaddress.IPv4Address(public).is_global:
+        raise ValueError("The public resolver must be a global IPv4 address")
+    sources = dns.get("sources", [])
+    if not isinstance(sources, list) or len(sources) > 8:
+        raise ValueError("Configure at most eight DNS sources")
+    sources = [str(ipaddress.IPv4Address(value)) if isinstance(value, str) else None for value in sources]
+    if None in sources or len(set(sources)) != len(sources):
+        raise ValueError("Invalid DNS sources")
+    result.update(public_resolver=str(ipaddress.IPv4Address(public)),
+                  local_domains=selector_list(dns["local_domains"], 1),
+                  bootstrap_domains=selector_list(dns.get("bootstrap_domains", []), 0),
+                  sources=sources,
+                  lease_probes=dns_probes(dns.get("lease_probes", []), mode),
+                  health_probes=dns_probes(dns.get("health_probes", []), mode))
+    if mode == "fake":
+        pool = dns["fake_pool"]
+        network = ipaddress.IPv4Network(pool) if isinstance(pool, str) else None
+        if network is None or str(network) != pool or not 16 <= network.prefixlen <= 24 or not network.subnet_of(FAKE_RANGE):
+            raise ValueError("The FakeDNS pool must be a /16 to /24 inside 198.18.0.0/15")
+        suffixes = dns.get("search_suffixes", [])
+        if (not isinstance(suffixes, list) or len(suffixes) > 8 or len(set(suffixes)) != len(suffixes)):
+            raise ValueError("Invalid resolver search suffixes")
+        result.update(fake_pool=pool, search_suffixes=[domain_name(value) for value in suffixes])
+    return result
+
+
 def resolver_list(values):
     if not isinstance(values, list) or not 1 <= len(values) <= 16:
         raise ValueError("Configure one to sixteen resolvers")
@@ -140,16 +235,8 @@ def validate_v2(device):
     ports = [capture["tproxy_port"], capture["divert_port"]]
 
     if "dns" in device:
-        dns = device["dns"]
-        fields(dns, {"internal_resolvers", "lease_resolvers", "port"},
-               {"internal_resolvers", "lease_resolvers"})
-        addresses = resolver_list(dns["internal_resolvers"])
-        lease = resolver_list(dns["lease_resolvers"])
-        if set(addresses) != set(lease):
-            raise ValueError("Resolver candidates must match the lease allowlist")
-        port = number(dns.get("port", DNS_PORT), 1, 65535)
-        normalized["dns"] = {"internal_resolvers": addresses, "lease_resolvers": lease, "port": port}
-        ports.append(port)
+        normalized["dns"] = dns_section(device["dns"])
+        ports.append(normalized["dns"]["port"])
     if len(ports) != len(set(ports)):
         raise ValueError("Listener ports must be distinct")
 

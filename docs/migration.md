@@ -34,7 +34,7 @@ Validate the offline output and use a fresh VM for live direct IPv4 trials. [Qui
 | `unsupported` | The value cannot be expressed in v2 as written |
 | `unknown` | Not recognized; review it before relying on the draft |
 
-The draft only contains fields that the public runtime executes: the backend source, `checks.local`, `checks.public` and `expect.hostname`. Host DNS capture, egress auditing, policy maintenance, host-name capture exclusions and explicit SOCKS/HTTP listeners remain `deferred`. While any key is `deferred`, the public runtime would behave differently from the legacy deployment, so keep the legacy deployment in service.
+The draft only contains fields that the public runtime executes: the backend source, `checks.local`, `checks.public`, `expect.hostname` and, for the unified plain host DNS, a `dns` section in `split` or `fake` mode with `fallback: direct`, which keeps the legacy behavior of sending system DNS to the platform resolver while the core is unhealthy. Other legacy DNS forms are `unsupported`. The legacy lease checked site-specific names; add them as `dns.lease_probes` in the deployment's own device file. Egress auditing, policy maintenance, host-name capture exclusions and explicit SOCKS/HTTP listeners remain `deferred`. While any key is `deferred`, the public runtime would behave differently from the legacy deployment, so keep the legacy deployment in service.
 
 The command writes nothing by default. `--write NEW_FILE` creates a new `0600` file and never overwrites an existing one. Keep drafts and reports for a real deployment outside the checkout, next to the deployment's own records.
 
