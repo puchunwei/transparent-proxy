@@ -197,6 +197,49 @@ def configured(rt, stopped):
     return [cls(rt, owner, stopped) for cls in types]
 
 
+def logger_identity(pid, parent, proc=Path("/proc")):
+    if type(pid) is not int or pid <= 1 or type(parent) is not int or parent <= 1:
+        return False
+    directory = proc / str(pid)
+    fields = (directory / "stat").read_text().rsplit(") ", 1)[-1].split()
+    argv = (directory / "cmdline").read_bytes().split(b"\0")
+    return (len(fields) >= 4 and fields[0] != "Z" and fields[1:4] == [str(parent), str(pid), str(pid)]
+            and argv == [os.fsencode(a) for a in EventLog.argv] + [b""])
+
+
+def health_failures(rt, generation, since=None, now=None):
+    """Check this capture's configured helpers for upgrade or rollback acceptance."""
+    limits = {}
+    if "dns" in rt.device:
+        limits.update({"dns-lease": dns.LEASE_ELEMENT_SECONDS, "dns-health": 150})
+    if "audit" in rt.device:
+        limits["audit"] = 150
+    if rt.device.get("logging", {}).get("enabled"):
+        limits["logging"] = 7
+    if not limits:
+        return []
+    if now is None:
+        now = time.time()
+    owner = json.loads(rt.owner.read_bytes())
+    if owner.get("token") != generation or any(owner.get(k) != v for k, v in rt.identity.items()):
+        return list(limits)
+    failures = []
+    for name, seconds in limits.items():
+        try:
+            row = json.loads((rt.state / (name + ".json")).read_bytes())
+            stamp = row["at"]
+            healthy = (type(stamp) in (int, float) and 0 <= now - stamp < seconds
+                       and (since is None or stamp >= since) and row["ok"] is True
+                       and row["generation"] == generation and all(row.get(k) == v for k, v in rt.identity.items()))
+            if healthy and name == "logging":
+                healthy = logger_identity(row.get("pid"), owner.get("pid"))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            healthy = False
+        if not healthy:
+            failures.append(name)
+    return failures
+
+
 class Runner:
     def __init__(self, helpers, stopped):
         self.helpers, self.stopped, self.threads = helpers, stopped, []

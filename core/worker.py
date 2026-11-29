@@ -173,6 +173,10 @@ class Capture(Runtime):
             result["dns_capture"] = self.dns_leased(owner)
         return result
 
+    def helper_failures(self, generation, since=None):
+        from core.sidecars import health_failures
+        return health_failures(self, generation, since)
+
     def listening(self, port, timeout=8):
         output = {flag: self.cmd("ss", "-H", flag, "sport", "=", ":" + str(port), timeout=timeout).stdout
                   for flag in ("-lnt", "-lnu")}

@@ -51,10 +51,10 @@ if result.testsRun != int(expected):
     run_suite core/observe 11
     run_suite platforms/linux/gateway 12
     run_suite compat_tests 27
-    run_suite review_tests 172
+    run_suite review_tests 174
 )
-echo '453 public tests OK'
+echo '455 public tests OK'
 if [ "$parity" = 1 ]; then
     run_suite tests 4 --parity
-    echo '453 + 4 OK'
+    echo '455 + 4 OK'
 fi

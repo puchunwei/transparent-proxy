@@ -267,7 +267,11 @@ def sample(capture, since):
             port = rt.device["listeners"]["socks"]["port"]
             if not rt.cmd("ss", "-H", "-lnt", "sport", "=", ":" + str(port)).stdout.strip():
                 failures.append("socks-listener")
-        if "audit" in rt.device:
+        if hasattr(rt, "helper_failures"):
+            failures += rt.helper_failures(record["capture"], since)
+        elif "tproxy-logs.service" not in UNITS:
+            failures.append("missing-helper-health")
+        elif "audit" in rt.device:
             audit = json.loads((rt.state / "audit.json").read_bytes())
             if not (audit["at"] >= (since if since is not None else time.time() - 180) and audit.get("ok") is True):
                 failures.append("egress-audit")

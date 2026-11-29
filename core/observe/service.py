@@ -16,7 +16,6 @@ from core.config import validate_v2
 from core.observe import events
 from core.state import Trial
 from tproxy.config import safe_file
-from tproxy.health import notify
 
 STATE = Path("/var/lib/transparent-proxy")
 DIRECTORY = STATE / "events"
@@ -112,7 +111,7 @@ def run():
             stack.callback(stop_process, journal)
             selector = stack.enter_context(selectors.DefaultSelector())
             selector.register(journal.stdout, selectors.EVENT_READ)
-            notified = False
+            ready = False
             heartbeat = 0
             while not stopping:
                 if host_process.poll() is not None or journal.poll() is not None:
@@ -125,14 +124,12 @@ def run():
                 if time.monotonic() >= heartbeat:
                     value = json.loads((directory / "host-status.json").read_bytes())
                     healthy = current_host(value, namespace, started, time.time())
-                    if notified and not healthy:
+                    if ready and not healthy:
                         raise RuntimeError("Host observation heartbeat expired")
                     gateway.status(dict(scope="gateway", active=False, reason="scope-disabled"))
                     proxy.status(dict(scope="proxy", active=True, namespace=namespace, unit=CORE_UNIT))
-                    if healthy and not notified:
-                        notify()
-                        notified = True
-                    heartbeat = time.monotonic() + (15 if notified else 0.5)
+                    ready = healthy
+                    heartbeat = time.monotonic() + (15 if ready else 0.5)
     finally:
         for store in (host, proxy, gateway):
             store.status(dict(scope=store.scope, active=False, namespace=namespace))

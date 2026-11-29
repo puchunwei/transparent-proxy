@@ -30,6 +30,61 @@ class Sidecars(unittest.TestCase):
     def read(self, name):
         return json.loads((self.rt.state / (name + ".json")).read_bytes())
 
+    def test_upgrade_requires_live_current_generation_for_each_configured_feature(self):
+        self.rt.device.update(audit={}, logging={"enabled": True})
+        self.rt.identity = {"boot_id": "boot", "netns": "ns"}
+        token = self.owner["token"]
+        names = ["dns-lease", "dns-health", "audit", "logging"]
+        for name in names:
+            (self.rt.state / (name + ".json")).write_text(json.dumps(
+                dict(self.rt.identity, generation=token, at=99, ok=True, pid=124)))
+        with patch.object(sidecars, "logger_identity", return_value=True) as identity:
+            self.assertEqual(sidecars.health_failures(self.rt, token, since=98, now=100), [])
+            identity.assert_called_once_with(124, self.owner["pid"])
+            self.assertEqual(sidecars.health_failures(self.rt, token, since=100, now=100), names)
+            self.assertEqual(sidecars.health_failures(self.rt, token, now=108), ["dns-lease", "logging"])
+            self.assertEqual(sidecars.health_failures(self.rt, "f" * 32, now=100), names)
+            self.assertEqual(sidecars.health_failures(self.rt, token, now=1), names)
+            identity.return_value = False
+            self.assertEqual(sidecars.health_failures(self.rt, token, now=100), ["logging"])
+            (self.rt.state / "dns-health.json").unlink()
+            (self.rt.state / "audit.json").write_text(json.dumps(dict(self.read("audit"), ok=1)))
+            self.assertEqual(sidecars.health_failures(self.rt, token, now=100), ["dns-health", "audit", "logging"])
+        self.rt.device = {}
+        self.assertEqual(sidecars.health_failures(self.rt, token, now=100), [])
+        pid, parent = 124, 512
+        directory = self.rt.state / str(pid)
+        directory.mkdir()
+        (directory / "cmdline").write_bytes(b"\0".join(map(os.fsencode, sidecars.EventLog.argv)) + b"\0")
+        (directory / "stat").write_text(f"{pid} (python) S {parent} {pid} {pid} 0")
+        self.assertTrue(sidecars.logger_identity(pid, parent, self.rt.state))
+        self.assertFalse(sidecars.logger_identity(pid, parent + 1, self.rt.state))
+        (directory / "cmdline").write_bytes(b"other\0")
+        self.assertFalse(sidecars.logger_identity(pid, parent, self.rt.state))
+
+    def test_frozen_upgrade_sample_reads_installed_helper_contract(self):
+        import ast
+        from core import upgrade
+        module = ast.parse(upgrade.OPERATIONS)
+        module.body = [fn for fn in module.body if isinstance(fn, ast.FunctionDef) and fn.name == "sample"]
+        from types import SimpleNamespace
+        record = {"phase": "committed", "capture": self.owner["token"], "id": "trial", "device": {}}
+        self.rt.device = {}
+        self.rt.helper_failures.return_value = ["logging"]
+        system = Mock()
+        system.capture.return_value = record["capture"]
+        system.units.return_value = []
+        scope = {"verify_install": lambda: True, "ledger": lambda: Mock(read=lambda: record),
+                 "worker": SimpleNamespace(Capture=lambda device: self.rt, System=lambda rt: system),
+                 "UNITS": ("tproxy.service",), "time": time, "json": json}
+        exec(compile(module, "<frozen-sample>", "exec"), scope)
+        self.assertEqual(scope["sample"](True, 14)["failures"], ["logging"])
+        self.rt.helper_failures.assert_called_once_with(record["capture"], 14)
+        del self.rt.helper_failures
+        self.assertTrue(scope["sample"](True, 14)["failures"])
+        scope["UNITS"] += ("tproxy-logs.service",)
+        self.assertEqual(scope["sample"](True, 14)["failures"], [])
+
     def test_lease_retries_immediately_after_failed_probe_and_rechecks_owner(self):
         lease = sidecars.DnsLease(self.rt, self.owner, self.stop, self.log)
         self.rt.listening.side_effect = [False, True]
