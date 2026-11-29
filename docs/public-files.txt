@@ -27,6 +27,7 @@ core/state.py
 core/supervise.py
 core/worker.py
 docs/compatibility.md
+docs/deploy-host.md
 docs/migration.md
 docs/public-files.txt
 docs/quickstart.md
@@ -34,6 +35,7 @@ docs/troubleshooting.md
 examples/device.v2.gateway.json
 examples/device.v2.host-dns.json
 examples/device.v2.minimal.json
+examples/device.v2.private-host.json
 install.py
 install.sh
 platforms/__init__.py

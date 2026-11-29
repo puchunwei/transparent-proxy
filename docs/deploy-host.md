@@ -1,0 +1,74 @@
+# Deploy host DNS and transparent proxy
+
+This example routes a Linux host's eligible IPv4 TCP and UDP connections through an operator-provided Xray configuration. It also relays the host's UDP and TCP DNS requests destined for a designated private resolver. The core listens on loopback. Applications running in the host network namespace use the same path. Forwarded LAN traffic and containers with their own network namespaces require a separate deployment or an explicitly configured client proxy.
+
+## Prepare your host
+
+Use a Linux VM with systemd, IPv4 TPROXY, policy routing, Python 3.10+, Xray and its required assets, nftables, iproute2, util-linux (`setpriv`), curl, and dig for the checks below. Keep console access for the initial trial. Pick unused numeric UID and GID values for the core, an available listener port, and the private DNS resolver your host actually uses. Confirm the resolver is reachable from the host. The runtime refuses an IPv6 default route. See the [configuration reference](../CONFIGURATION.md) for supported capture scopes, marks, bypasses and DNS modes.
+
+Run the following as root from a trusted checkout on a fresh host. Keep the operator configuration outside the public repository. Replace `/secure/operator/xray-source.json` with your own valid Xray client configuration containing its outbounds, routing rules and any upstream credentials.
+
+```sh
+umask 077
+T=/usr/local/bin/tproxy
+./install.sh --dry-run
+./install.sh
+systemctl daemon-reload
+install -d -m 700 /root/tproxy-site
+install -d -m 755 /etc/transparent-proxy
+install -m 600 -o root -g root /secure/operator/xray-source.json /etc/transparent-proxy/xray-source.json
+install -m 600 examples/device.v2.private-host.json /root/tproxy-site/device.v2.json
+```
+
+Edit the private copy. Set `expect.hostname` to the output of `uname -n`, choose the core UID/GID, and replace both example resolver addresses with the actual RFC 1918 resolver address. A host using a local stub needs to send upstream DNS to that resolver. Set the source configuration's default outbound to the upstream you want to use and review its direct routes. The [synthetic device](../examples/device.v2.private-host.json) enables DNS relay. Use `split` for separate local and public resolvers or `fake` for address-pool answers and name recovery. Those modes also need host-specific fields. [DNS fields](../CONFIGURATION.md)
+
+```sh
+"$T" init --from /root/tproxy-site/device.v2.json
+"$T" doctor
+"$T" render --format nft > /root/tproxy-site/preview.nft
+```
+
+This example leaves the optional egress gate unconfigured. If capture stops, ordinary host routing can resume. Sites requiring fail-closed egress must supply and test their own gate settings, including allowances for their actual upstream. The DNS `fallback` setting controls queries to the designated resolver during a DNS lease failure. [Gate behavior](../CONFIGURATION.md)
+
+## Verify the trial
+
+Set these values in the same root shell. Use a hostname that your resolver should answer and an HTTPS trace endpoint you approve which returns a line of the form `ip=ADDRESS`. Use the public IPv4 address that your upstream is expected to report. Test every trace endpoint required by your site. These probes need no token and send no model requests.
+
+```sh
+RESOLVER=10.23.0.53
+DNS_NAME=service.example.test
+TRACE_URL=https://trace.example.test/cdn-cgi/trace
+EXPECTED_EXIT=203.0.113.10
+ip -4 rule show > /root/tproxy-site/rules.before
+nft list tables > /root/tproxy-site/tables.before
+dig +time=3 +tries=1 @"$RESOLVER" "$DNS_NAME" A
+"$T" up --trial 10m
+systemctl is-active tproxy.service
+systemctl is-active tproxy-core.service
+systemctl is-active tproxy-dns.service
+journalctl -b -u tproxy-dns.service -n 10 --no-pager
+dig +time=3 +tries=1 @"$RESOLVER" "$DNS_NAME" A
+dig +tcp +time=3 +tries=1 @"$RESOLVER" "$DNS_NAME" A
+getent ahostsv4 "$DNS_NAME"
+curl -q -4fsS --noproxy '*' --max-time 15 "$TRACE_URL" |
+  grep -Fx "ip=$EXPECTED_EXIT"
+```
+
+Compare DNS answers with the records expected by your site, confirm the current DNS journal shows `enabled`, and repeat the site's application and UDP checks. A matching IP validates that specific HTTP request. If any required check fails, run `"$T" off` and verify original connectivity. To rehearse recovery, leave the first trial uncommitted and verify the original routes, nft table names, DNS and service behavior after the timer expires.
+
+## Enable and verify startup
+
+Start a fresh trial after a rollback. Repeat your checks and issue the following from a verified connection while the trial is active.
+
+```sh
+"$T" commit
+"$T" enable
+systemctl is-enabled tproxy-boot.service
+systemctl is-enabled tproxy-gate.service
+```
+
+Schedule a reboot with console access and your site's recovery procedure ready. After reconnecting, verify `tproxy-bootstrap.service`, `tproxy-boot.service`, `tproxy.service`, `tproxy-core.service` and `tproxy-dns.service` individually with `systemctl is-active`. Read `journalctl -b -u tproxy-boot.service`. Repeat the DNS, egress, UDP and application checks above to validate this boot. The installed program verifies the device digest, PID 1 and namespace identity. It refuses startup on conflicting authorization or leftover resources.
+
+To opt into event sampling, add `"logging": {"enabled": true}` when preparing the device. `tproxy-logs.service` records sampled host firewall verdict metadata and core error categories under `/var/lib/transparent-proxy/events`. Inspect the host and proxy status timestamps and check the service is active. A sample has limited coverage. For periodic egress checks, configure your own `audit.trace_url` and `audit.expected_exit_ip` and verify this boot's `/var/lib/transparent-proxy/audit.json` contains a fresh timestamp and `ok: true`.
+
+To retire capture and its durable intent, run `"$T" off`, verify original connectivity, then `"$T" uninstall --dry-run`. The normal uninstall preserves private configuration. Redistribute the public project with its [MIT license](../LICENSE) and keep your credentials, real device, renders, audit records and operational logs in your own private storage.

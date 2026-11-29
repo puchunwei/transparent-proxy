@@ -1,6 +1,6 @@
 # transparent-proxy · Linux implemented, macOS planned
 
-Preview Linux IPv4 traffic capture rules and the matching Xray configuration before starting a timed trial. The live profile captures eligible host TCP and UDP connections and forwards them through a local **direct** Xray outbound. A direct trial keeps the host's normal egress address.
+Capture eligible IPv4 TCP and UDP connections from a Linux host, and optionally divert its DNS queries to a local Xray core. Use the direct profile to test capture with the host's usual egress, or supply a private Xray configuration to route traffic through your own upstream. [Deploy DNS and proxy on your host](docs/deploy-host.md)
 
 From a checkout with Python 3.10 or newer, preview the synthetic example as an ordinary user:
 
@@ -19,7 +19,7 @@ python3 cli.py render --config examples/device.v2.minimal.json --format backend
 
 `tproxy migrate-config --from V1_DEVICE` prints a v2 draft and lists which legacy keys the public runtime can already execute and which capability areas are still missing. It writes nothing by default.
 
-For a new deployment, use `./install.sh` on a disposable VM with console access and supply a trusted Xray executable separately. The installer provides the host/direct IPv4 runtime, seven guard modules and eleven systemd units and a Docker ordering drop-in: capture, backend, observation, egress gate, startup authorization and durable startup, Docker explicit network, the host DNS lease with its health service and timer, and the egress audit. Gateway and backend binaries require separate provisioning. The retained `install.py` describes the legacy installation layout. Both installers target the same library directory, so use a clean VM for migration. [Migration](docs/migration.md)
+For a new deployment, use `./install.sh` on a disposable VM with console access and supply a trusted Xray executable separately. The installer includes the IPv4 capture runtime, systemd units for DNS, egress controls, optional traffic logging and durable startup, and a Docker ordering drop-in. The retained `install.py` describes the legacy installation layout. Both installers target the same library directory, so use a clean VM for migration. [Migration](docs/migration.md)
 
 The default trial lasts ten minutes. To keep it for the current boot, verify connectivity and run `tproxy commit`; `tproxy enable` then starts the verified device at every boot. Run `tproxy off` to remove owned capture resources. [Quickstart](docs/quickstart.md) · [Compatibility record](docs/compatibility.md)
 

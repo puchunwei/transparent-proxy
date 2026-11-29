@@ -226,6 +226,7 @@ class WorkerContract(unittest.TestCase):
             with patch.object(worker, "context", return_value=gate), patch.object(worker, "safe_file"), \
                     patch.object(worker, "DEVICE", device), patch.object(worker, "Capture"), \
                     patch.object(worker.lifecycle.guard()[1], "runtime_identity", return_value=identity), \
+                    patch.object(worker.lifecycle, "enabled", return_value=False), \
                     patch.object(worker, "System", return_value=ops), \
                     patch.object(cli, "DEFAULT_DEVICE", device):
                 def invoke(*args):
