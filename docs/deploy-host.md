@@ -94,3 +94,8 @@ The upgrade runs in a transient `tproxy-upgrade-ID.service`, so a closed termina
 Maintainers publish by setting `version` in `pyproject.toml`, committing to `main` and pushing a `vX.Y.Z` tag (`vX.Y.Z-rc1` for a prerelease). The release workflow refuses a tag that is not on `main` or does not match the version, runs the public suites, builds with `scripts/build-release.py` and creates the release.
 
 To retire capture and its durable intent, run `"$T" off`, verify original connectivity, then `"$T" uninstall --dry-run`. The normal uninstall preserves private configuration. Redistribute the public project with its [MIT license](../LICENSE) and keep your credentials, real device, renders, audit records and operational logs in your own private storage.
+### Upgrading to the five-unit layout
+
+Install and verify v0.2.3 first when upgrading from v0.2.2 or earlier. This bridge keeps all twelve unit definitions. The installed manager handles the next upgrade and can retire the seven old helpers. Before stopping capture, it verifies the installed files and records each helper's active state, timer state and persistent or runtime dependency links. A locally overridden unit requires operator review.
+
+Configure the site acceptance command before migration. It receives the digest of the installed candidate or restored release in `TPROXY_RELEASE` and the phase start time in `TPROXY_ACCEPTANCE_SINCE`. Store evidence under `TPROXY_UPGRADE_DIR`. Each rollback attempt gets its own directory. A failed check on the restored release produces `rollback_failed`.

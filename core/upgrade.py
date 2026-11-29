@@ -45,6 +45,12 @@ GATE_FILES = {f"{inst.LIB}/platforms/linux/guard/host_lock.py", f"{inst.LIB}/cor
 NETWORK_FILES = {f"{inst.LIB}/platforms/linux/guard/docker_network.py"}
 CAPTURE_UNITS = ("tproxy-logs.service", "tproxy-audit.service", "tproxy-dns.service", "tproxy.service",
                  "tproxy-core.service")
+FOLDED_UNITS = ("tproxy-dns-health.timer", "tproxy-dns-health.service", "tproxy-observe.service",
+                "tproxy-audit.service", "tproxy-dns.service", "tproxy-logs.service", "tproxy-bootstrap.service")
+FIVE_UNITS = {"tproxy.service", "tproxy-boot.service", "tproxy-gate.service", "tproxy-network.service", "tproxy-core.service"}
+UNIT_DIR = "etc/systemd/system"
+LINK_DIRS = (UNIT_DIR, "run/systemd/system")
+DEPENDENCIES = (".wants", ".requires", ".upholds")
 PYTHON = "/usr/bin/python3"
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
 HEALTH_SECONDS = 120
@@ -137,6 +143,11 @@ def save(path, value):
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(tmp, path)
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
     finally:
         Path(tmp).unlink(missing_ok=True)
 
@@ -180,9 +191,9 @@ OPERATIONS = r"""
 import json, subprocess, sys, time
 sys.path.insert(0, sys.argv[1])
 from core import lifecycle, worker
-from core.installation import verify_install
+from core.installation import UNITS, verify_install
 from core.state import Trial
-UNITS = ("tproxy-logs.service", "tproxy-audit.service", "tproxy-dns.service", "tproxy.service", "tproxy-core.service")
+CAPTURE = ("tproxy-logs.service", "tproxy-audit.service", "tproxy-dns.service", "tproxy.service", "tproxy-core.service")
 
 def ledger(device=None):
     gate = worker.context()
@@ -199,9 +210,12 @@ def installed():
 def snapshot():
     trial = ledger()
     record = trial.read()
-    states = subprocess.run(["/usr/bin/systemctl", "is-active", *UNITS], capture_output=True, text=True,
+    units = [u for u in CAPTURE if u in UNITS]
+    states = subprocess.run(["/usr/bin/systemctl", "is-active", *units], capture_output=True, text=True,
                             timeout=30).stdout.split()
-    busy = [u for u, state in zip(UNITS, states) if state not in ("inactive", "failed")]
+    if len(states) != len(units):
+        raise RuntimeError("Incomplete service state")
+    busy = [u for u, state in zip(units, states) if state not in ("inactive", "failed")]
     if record is None or not trial.current(record):
         return {"capture": False, "busy": busy}
     data, device = installed()
@@ -301,8 +315,9 @@ class Host:
         return result
 
     def unit_in_use(self, unit):
-        return any(self.systemctl(verb, unit, check=False).stdout.strip() in ("active", "activating", "enabled")
-                   for verb in ("is-active", "is-enabled"))
+        state = self.systemctl("is-active", unit, check=False).stdout.strip()
+        enabled = self.systemctl("is-enabled", unit, check=False).stdout.strip()
+        return state not in ("inactive", "failed") or enabled not in ("static", "disabled")
 
     def operation(self, *args, timeout=180):
         result = subprocess.run([PYTHON, "-I", "-B", "-c", OPERATIONS, str(self.library), *args],
@@ -363,12 +378,11 @@ class Host:
         values = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
         return values.get("ActiveState"), values.get("NRestarts")
 
-    def check(self, argv, timeout, release, directory):
-        # Output is discarded: a site check may print private values. It receives the new release digest
-        # and this upgrade's private directory for its own evidence.
+    def check(self, argv, timeout, release, directory, since):
+        # Output can contain private values. The site writes its evidence separately for each phase.
         try:
             result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, cwd="/",
-                                    env=dict(ENV, HOME="/root", TPROXY_RELEASE=release,
+                                    env=dict(ENV, HOME="/root", TPROXY_RELEASE=release, TPROXY_ACCEPTANCE_SINCE=str(since),
                                              TPROXY_UPGRADE_DIR=str(directory)))
         except subprocess.TimeoutExpired:
             return "timeout"
@@ -394,7 +408,7 @@ def health(host, capture, since=None, timeout=None, settle=None, sleep=time.slee
     # Services must stay up without restarting, under the same authorization, for a while.
     before = {unit: host.restarts(unit) for unit in value["units"]}
     sleep(settle)
-    again = host.sample(capture, None)
+    again = host.sample(capture, since)
     failures = list(again["failures"])
     if again["record"] != value["record"]:
         failures.append("authorization-changed")
@@ -411,6 +425,119 @@ class Stopped(Exception):
     """The upgrade service was asked to stop; the previous release is restored."""
 
 
+def folded(plan):
+    def inventory(records):
+        return {p.name for p in map(Path, records) if str(p.parent) == UNIT_DIR and p.suffix in (".service", ".timer")}
+    old, new = inventory(plan["old"]), inventory(plan["new"])
+    if not (old - new).intersection(FOLDED_UNITS):
+        return ()
+    if old != FIVE_UNITS.union(FOLDED_UNITS) or new != FIVE_UNITS:
+        raise Refused("Unexpected unit inventory for the five-unit migration")
+    return FOLDED_UNITS
+
+
+def check_removed(host, plan):
+    migrating = folded(plan)
+    for name in set(plan["old"]) - set(plan["new"]):
+        unit = Path(name)
+        if (str(unit.parent) == UNIT_DIR and unit.suffix in (".service", ".timer") and
+                unit.name not in migrating and host.unit_in_use(unit.name)):
+            raise Refused("A unit removed by the new release is active or enabled: " + unit.name)
+
+
+def unit_links(prefix, unit):
+    """Find the exact persistent and runtime dependency links to the owned unit."""
+    links = {}
+    for directory in LINK_DIRS:
+        root = Path(prefix) / directory
+        if not root.exists():
+            continue
+        for group in root.iterdir():
+            if not group.name.endswith(DEPENDENCIES):
+                continue
+            path = group / unit
+            if not os.path.lexists(path):
+                continue
+            if group.is_symlink() or not path.is_symlink():
+                raise Refused("Foreign dependency for " + unit)
+            target = os.readlink(path)
+            owner = os.path.normpath(os.path.join("/", directory, group.name, target))
+            if owner != "/" + UNIT_DIR + "/" + unit:
+                raise Refused("Foreign dependency target for " + unit)
+            links[str(path.relative_to(prefix))] = target
+    return links
+
+
+def unit_state(host, unit):
+    keys = "Id,Names,LoadState,FragmentPath,NeedDaemonReload,DropInPaths,ActiveState,SubState,UnitFileState"
+    result = host.systemctl("show", "--all", "--property=" + keys, unit, check=False)
+    return dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+
+
+def snapshot_units(host, prefix, units):
+    states = {}
+    for unit in units:
+        props = unit_state(host, unit)
+        links = unit_links(prefix, unit)
+        active = props.get("ActiveState")
+        enabled = props.get("UnitFileState")
+        if (props.get("LoadState") != "loaded" or props.get("Id") != unit or props.get("Names") != unit or
+                props.get("FragmentPath") != "/" + UNIT_DIR + "/" + unit or props.get("DropInPaths") != "" or
+                props.get("NeedDaemonReload") != "no" or active not in ("active", "inactive") or
+                enabled not in ("static", "disabled", "enabled", "enabled-runtime") or
+                (enabled.startswith("enabled") and not links)):
+            raise Refused("Cannot restore exact unit state: " + unit)
+        states[unit] = dict(active=active, enabled=enabled, sub=props["SubState"], links=links)
+    return states
+
+
+def retire_units(host, prefix, states):
+    for unit, state in states.items():
+        # Capture shutdown can already have stopped dependencies. Stop remaining jobs while
+        # their definitions still exist. In particular, stopping bootstrap must not stop boot.
+        if unit_links(prefix, unit) != state["links"]:
+            raise Refused("Unit links changed: " + unit)
+        host.systemctl("stop", "--job-mode=ignore-dependencies", unit, timeout=90)
+        for relative in state["links"]:
+            (Path(prefix) / relative).unlink()
+
+
+def restore_links(prefix, states):
+    for unit, state in states.items():
+        current = unit_links(prefix, unit)
+        for relative, target in state["links"].items():
+            if current.get(relative) == target:
+                continue
+            path = Path(prefix) / relative
+            if (str(Path(relative).parent.parent) not in LINK_DIRS or path.name != unit or
+                    not path.parent.name.endswith(DEPENDENCIES) or path.parent.is_symlink()):
+                raise Refused("Unsafe unit link: " + unit)
+            path.parent.mkdir(mode=0o755, exist_ok=True)
+            path.symlink_to(target)
+
+
+def restore_activity(host, prefix, states):
+    # Starting the old capture can activate its DNS timer, even when the timer was previously stopped.
+    # Start owners first, then stop units that were originally inactive, and independently re-read all states.
+    for desired in ("active", "inactive"):
+        for unit in reversed(states):
+            if states[unit]["active"] == desired and unit_state(host, unit).get("ActiveState") != desired:
+                verb = "start" if desired == "active" else "stop"
+                host.systemctl(verb, "--job-mode=ignore-dependencies", unit, timeout=90)
+    if snapshot_units(host, prefix, states) != states:
+        raise RuntimeError("Previous unit state was not restored")
+
+
+def site_failures(host, plan, release, directory, since):
+    if not plan.get("check"):
+        return []
+    try:
+        code = host.check(plan["check"], plan.get("check_timeout", 600), pin(plan[release]), directory, since)
+        return ["site-check:exit-" + str(code)] if code else []
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        return ["site-check:" + type(error).__name__]
+
+
 def execute(directory, host, prefix="/", out=print, sleep=time.sleep):
     """Perform a staged upgrade; returns its final state."""
     plan = json.loads((directory / "plan.json").read_bytes())
@@ -424,24 +551,36 @@ def execute(directory, host, prefix="/", out=print, sleep=time.sleep):
     try:
         with host.lock():
             try:
+                if inst.installed_release(prefix)[0] != plan["old"]:
+                    raise Refused("Installed release changed after staging")
+                check_removed(host, plan)
                 before = host.snapshot()
-                journal.step("checked", capture=before["capture"])
                 failures = health(host, before["capture"], timeout=PRECHECK_SECONDS, settle=0, sleep=sleep)
                 if failures:
                     raise Refused("The installed release is not healthy: " + ", ".join(failures))
+                retired = snapshot_units(host, prefix, folded(plan))
+                journal.step("checked", capture=before["capture"], retired=retired)
             except (Refused, ValueError, OSError, RuntimeError, KeyError, subprocess.SubprocessError) as error:
                 return journal.finish("refused", error=reason(error))
-            started = time.time()
             try:
                 if before["capture"]:
                     journal.step("stopping")
                     host.stop()
+                if retired:
+                    journal.step("retiring")
+                    retire_units(host, prefix, retired)
                 journal.step("replacing")
                 inst.replace_release(prefix, *new, adopt=plan["old"])
                 host.reload()
+                for unit in retired:
+                    state = unit_state(host, unit)
+                    if (state.get("LoadState") != "not-found" or state.get("ActiveState") != "inactive" or
+                            unit_links(prefix, unit)):
+                        raise Unhealthy(["retired:" + unit])
                 for action in workers:
                     journal.step("reapplying", worker=action)
                     host.run_installed(action)
+                started = time.time()
                 if before["capture"]:
                     journal.step("starting")
                     host.start()
@@ -449,14 +588,12 @@ def execute(directory, host, prefix="/", out=print, sleep=time.sleep):
                 failures = health(host, before["capture"], since=started, sleep=sleep)
                 if not failures and plan.get("check"):
                     journal.step("site-check")
-                    code = host.check(plan["check"], plan.get("check_timeout", 600), pin(plan["new"]), directory)
-                    if code:
-                        failures = ["site-check:exit-" + str(code)]
+                    failures = site_failures(host, plan, "new", directory, started)
                 if failures:
                     raise Unhealthy(failures)
                 host.shield()
             except BaseException as error:
-                return rollback(journal, host, prefix, plan, old, before["capture"], started, error, sleep)
+                return rollback(journal, host, prefix, plan, old, before["capture"], retired, error, sleep)
             return journal.finish("upgraded")
     except (Refused, Stopped, ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
         # Raised before any change: the lock, the snapshot or a stop request.
@@ -469,19 +606,20 @@ def recover(directory, host, prefix="/", out=print, sleep=time.sleep):
     journal = Journal(directory, plan, out)
     steps = journal.value.get("steps", [])
     checked = [row for row in steps if row["step"] == "checked"]
-    if not checked or not any(row["step"] in ("stopping", "replacing") for row in steps):
+    if not checked or not any(row["step"] in ("stopping", "retiring", "replacing") for row in steps):
         # Nothing was changed before the interruption.
         return journal.finish("refused", error="Interrupted before any change")
     old = read_tree(directory / "backup", plan["old"])
     with host.lock():
-        return rollback(journal, host, prefix, plan, old, checked[0]["capture"], time.time(),
+        return rollback(journal, host, prefix, plan, old, checked[0]["capture"], checked[0].get("retired", {}),
                         RuntimeError("Upgrade service interrupted"), sleep)
 
 
-def rollback(journal, host, prefix, plan, old, capture, started, error, sleep):
+def rollback(journal, host, prefix, plan, old, capture, retired, error, sleep):
     host.shield()
     journal.step("rolling-back", error=reason(error), failures=getattr(error, "failures", []))
     problems = []
+    failures = []
     stopped = False
     try:
         host.stop()
@@ -490,6 +628,10 @@ def rollback(journal, host, prefix, plan, old, capture, started, error, sleep):
         problems.append("stop: " + reason(stop_error))
     try:
         inst.replace_release(prefix, *old, adopt=plan["new"])
+        try:
+            restore_links(prefix, retired)
+        except (OSError, Refused) as link_error:
+            failures.append("retired-links:" + reason(link_error))
         host.reload()
     except Exception as restore_error:
         return journal.finish("rollback_failed", error=reason(error), rollback=problems + ["restore: " + reason(restore_error)])
@@ -499,14 +641,18 @@ def rollback(journal, host, prefix, plan, old, capture, started, error, sleep):
             host.stop()
         except Exception as stop_error:
             problems.append("stop: " + reason(stop_error))
+            failures.append("stop-previous")
     for action in helpers(plan):
         try:
             host.run_installed(action)
         except Exception as helper_error:
             problems.append(action + ": " + reason(helper_error))
+            failures.append("worker:" + action)
+    started = time.time()
     if capture:
         for attempt in range(1, START_ATTEMPTS + 1):
             try:
+                started = time.time()
                 journal.step("restarting-previous", attempt=attempt)
                 host.start()
                 break
@@ -516,7 +662,17 @@ def rollback(journal, host, prefix, plan, old, capture, started, error, sleep):
                     host.stop()
                 if attempt < START_ATTEMPTS:
                     sleep(5)
-    failures = health(host, capture, since=started, sleep=sleep)
+        else:
+            failures.append("start-previous")
+    try:
+        restore_activity(host, prefix, retired)
+    except (OSError, RuntimeError, Refused, subprocess.SubprocessError) as restore_error:
+        failures.append("retired-units:" + reason(restore_error))
+    failures.extend(health(host, capture, since=started, sleep=sleep))
+    if plan.get("check"):
+        evidence = Path(tempfile.mkdtemp(dir=journal.path.parent, prefix=plan["id"] + "-rollback-"))
+        journal.step("previous-site-check", evidence=evidence.name, since=started)
+        failures.extend(site_failures(host, plan, "old", evidence, started))
     state = "rolled_back" if not failures else "rollback_failed"
     return journal.finish(state, error=reason(error), rollback=problems, failures=failures)
 
@@ -566,10 +722,7 @@ def prepare(host, prefix="/", source=inst.SOURCE, state=STATE, check=None, check
             "source": origin or {"type": "checkout", "path": str(source)}}
     if old_records == new_records:
         return dict(plan, unchanged=True), None
-    for name in changes["removed"]:
-        unit = name.rsplit("/", 1)[-1]
-        if name.startswith("etc/systemd/system/") and unit.endswith((".service", ".timer")) and host.unit_in_use(unit):
-            raise Refused("A unit removed by the new release is active or enabled: " + unit)
+    check_removed(host, plan)
     if dry_run:
         return plan, None
     root = state / "upgrades"
@@ -613,7 +766,7 @@ def launch(directory):
     unit = "tproxy-upgrade-" + directory.name
     script = directory / "manager" / inst.LIB / "core/upgrade.py"
     subprocess.run(["/usr/bin/systemd-run", "--quiet", "--collect", "--unit=" + unit,
-                    "--property=TimeoutStopSec=600", "--description=Transparent proxy in-place upgrade",
+                    "--property=TimeoutStopSec=infinity", "--description=Transparent proxy in-place upgrade",
                     PYTHON, "-I", "-B", str(script), "run", directory.name],
                    check=True, capture_output=True, timeout=30, env=ENV)
     return unit

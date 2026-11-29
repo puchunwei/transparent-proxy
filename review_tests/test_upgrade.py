@@ -3,6 +3,7 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -20,7 +21,7 @@ def quiet(*_, **__):
     pass
 
 
-class FakeHost:
+class FakeHost(upgrade.Host):
     """Records operations; health follows the release installed in the prefix."""
     def __init__(self, prefix, capture=True):
         self.prefix = prefix
@@ -73,9 +74,9 @@ class FakeHost:
     def restarts(self, unit):
         return ("active", "0")
 
-    def check(self, argv, timeout, release, directory):
+    def check(self, argv, timeout, release, directory, since):
         self.calls.append(("check", tuple(argv), release, directory.name))
-        return self.check_code
+        return self.check_code if b"release" in self.installed() else 0
 
     def unit_in_use(self, unit):
         return unit == "tproxy-retired.service"
@@ -86,7 +87,7 @@ class Fixture(unittest.TestCase):
         self.addCleanup(os.umask, os.umask(0o022))
         tmp = tempfile.TemporaryDirectory(dir="/tmp", prefix="tproxy-upgrade-test-")
         self.addCleanup(tmp.cleanup)
-        self.base = Path(tmp.name)
+        self.base = Path(tmp.name).resolve()
         self.prefix = self.base / "image"
         self.prefix.mkdir()
         self.state = self.base / "state"
@@ -173,8 +174,12 @@ class UpgradeContract(Fixture):
         self.assertEqual(self.manifest(), self.old_records)
         self.assertIn(("check", ("/usr/local/sbin/site-check", "--fast"), plan["new_release"], plan["id"]),
                       self.host.calls)
-        self.assertEqual(json.loads((directory / "status.json").read_bytes())["steps"][-2]["failures"],
+        steps = json.loads((directory / "status.json").read_bytes())["steps"]
+        self.assertEqual(next(row for row in steps if row["step"] == "rolling-back")["failures"],
                          ["site-check:exit-3"])
+        prior = [c for c in self.host.calls if c[0] == "check"][-1]
+        self.assertEqual(prior[2], plan["old_release"])
+        self.assertTrue(prior[3].startswith(plan["id"] + "-rollback-"))
 
     def test_stop_request_during_upgrade_restores_the_previous_release(self):
         _, directory = self.stage()
@@ -307,6 +312,136 @@ class UpgradeContract(Fixture):
                          ["authorization-changed"])
         host.sample = lambda capture, since: {"failures": ["capture"], "record": None, "units": []}
         self.assertEqual(upgrade.health(host, True, timeout=0, settle=1, sleep=lambda _: None), ["capture"])
+
+
+class FoldedMigration(Fixture):
+    names = ("tproxy-audit.service", "tproxy-bootstrap.service", "tproxy-dns.service",
+             "tproxy-dns-health.timer", "tproxy-dns-health.service", "tproxy-logs.service",
+             "tproxy-observe.service")
+
+    def setUp(self):
+        super().setUp()
+        # Keep the old layout explicit so this fixture also runs in the five-unit release.
+        sources, modes = upgrade.checkout_release(self.old_source)
+        for unit in self.names:
+            name = "etc/systemd/system/" + unit
+            sources.setdefault(name, b"[Unit]\n")
+            modes[name] = 0o644
+        inst.replace_release(self.prefix, sources, modes)
+        self.old_records = self.manifest()
+        self.activity = {u: ("inactive" if u.endswith(("observe.service", "health.service")) else "active")
+                         for u in self.names}
+        self.initial = dict(self.activity)
+        self.links = {}
+        for root, unit, target in (("etc", "tproxy-bootstrap.service", "../tproxy-bootstrap.service"),
+                                   ("run", "tproxy-audit.service", "/etc/systemd/system/tproxy-audit.service")):
+            link = self.prefix / root / "systemd/system/multi-user.target.wants" / unit
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(target)
+            self.links[link] = target
+        self.host.unit_in_use = lambda unit: unit in self.names
+        self.host.systemctl = self.systemctl
+        self.show_overrides = {}
+        self.checks = []
+        self.host.check = self.check
+
+    def systemctl(self, verb, *args, **kwargs):
+        names = [u for u in args if not u.startswith("-")]
+        for u in names:
+            self.assertIn(u, self.names)
+        unit = names[0]
+        if verb == "show":
+            fragment = "/etc/systemd/system/" + unit
+            exists = (self.prefix / fragment[1:]).exists()
+            enabled = [p for p in self.links if p.name == unit and p.is_symlink()]
+            file_state = ("enabled-runtime" if "run" in enabled[0].parts else "enabled") if enabled else "static"
+            values = dict(Id=unit, Names=unit, ActiveState=self.activity[unit],
+                          SubState="waiting" if unit.endswith(".timer") and self.activity[unit] == "active" else "dead",
+                          LoadState="loaded" if exists else "not-found", FragmentPath=fragment if exists else "",
+                          NeedDaemonReload="no", DropInPaths="", UnitFileState=file_state if exists else "")
+            values.update(self.show_overrides)
+            return subprocess.CompletedProcess([], 0 if exists else 4,
+                                               "\n".join(f"{k}={v}" for k, v in values.items()), "")
+        self.assertIn(verb, ("stop", "start"))
+        for unit in names:
+            self.assertTrue((self.prefix / "etc/systemd/system" / unit).is_file())
+            self.activity[unit] = "active" if verb == "start" else "inactive"
+        self.host.calls.append((verb + "-unit", names))
+        return subprocess.CompletedProcess([], 0, "", "")
+
+    def check(self, argv, timeout, release, directory, since):
+        self.assertEqual(release, upgrade.pin(self.manifest()))
+        self.assertTrue(directory.is_dir())
+        self.checks.append((release, directory, since))
+        return 0
+
+    def migration(self):
+        files = {name: path for name, path in inst.FILES.items() if name.split("/")[-1] not in self.names}
+        with patch.object(upgrade, "release_files", return_value=files):
+            return self.stage(check=["/site/check"])
+
+    def test_retires_only_the_owned_links_and_units_while_old_files_exist(self):
+        plan, directory = self.migration()
+        self.assertEqual(self.execute(directory), "upgraded")
+        self.assertEqual(self.manifest(), plan["new"])
+        self.assertEqual(set(self.activity.values()), {"inactive"})
+        self.assertFalse(any(os.path.lexists(p) for p in self.links))
+        self.assertFalse(any((self.prefix / "etc/systemd/system" / u).exists() for u in self.names))
+
+    def test_rollback_restores_links_timer_activity_and_verifies_previous_pin_with_new_evidence(self):
+        plan, directory = self.migration()
+        def fail_candidate(*args):
+            self.check(*args)
+            return int(args[2] == plan["new_release"])
+        self.host.check = fail_candidate
+        self.assertEqual(self.execute(directory), "rolled_back")
+        self.assertEqual(self.activity, self.initial)
+        self.assertEqual({p: os.readlink(p) for p in self.links}, self.links)
+        self.assertEqual([r[0] for r in self.checks], [plan["new_release"], plan["old_release"]])
+        self.assertGreater(self.checks[-1][2], self.checks[0][2])
+        self.assertNotEqual(self.checks[0][1].name, self.checks[-1][1].name)
+
+    def test_rollback_fails_when_previous_site_check_fails(self):
+        _, directory = self.migration()
+        self.host.check = lambda *args: 7
+        self.assertEqual(self.execute(directory), "rollback_failed")
+        self.assertIn("site-check:exit-7", upgrade.status(directory)["failures"])
+
+    def test_refuses_shadowed_unit_before_stopping_capture(self):
+        _, directory = self.migration()
+        self.show_overrides["FragmentPath"] = "/run/systemd/system/tproxy-audit.service"
+        self.assertEqual(self.execute(directory), "refused")
+        self.assertEqual(self.manifest(), self.old_records)
+        self.assertEqual(self.host.calls, ["lock"])
+
+    def test_a_partial_or_extended_unit_layout_cannot_use_the_migration(self):
+        folded = {name: path for name, path in inst.FILES.items() if name.split("/")[-1] not in self.names}
+        for extra in ("tproxy-logs.service", "tproxy-unrelated.service"):
+            name = "etc/systemd/system/" + extra
+            files = {**folded, name: "systemd/tproxy.service"}
+            with self.subTest(extra=extra), patch.object(upgrade, "release_files", return_value=files), \
+                 self.assertRaises(upgrade.Refused):
+                self.stage()
+
+    def test_installed_release_changed_after_staging_is_refused_before_retirement(self):
+        _, directory = self.migration()
+        (self.prefix / WORKER).write_bytes(b"# local edit\n")
+        self.assertEqual(self.execute(directory), "refused")
+        self.assertEqual(self.host.calls, ["lock"])
+
+    def test_interruption_after_unlink_uses_persisted_snapshot_on_recovery(self):
+        _, directory = self.migration()
+        class PowerLoss(BaseException):
+            pass
+        with patch.object(upgrade, "rollback", side_effect=PowerLoss), \
+             patch.object(inst, "replace_release", side_effect=OSError("write failed")), self.assertRaises(PowerLoss):
+            self.execute(directory)
+        self.assertFalse(any(os.path.lexists(p) for p in self.links))
+        self.assertEqual(upgrade.recover(directory, self.host, prefix=self.prefix, out=quiet,
+                                         sleep=lambda _: None), "rolled_back")
+        self.assertEqual(self.activity, self.initial)
+        self.assertEqual({p: os.readlink(p) for p in self.links}, self.links)
+        self.assertEqual(self.checks[0][0], upgrade.pin(self.old_records))
 
 
 class ReplaceRelease(Fixture):
