@@ -13,13 +13,14 @@ from pathlib import Path
 if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from core.config import direct_source, validate_v2
+from core.config import GATE_MARKS, direct_source, validate_v2
 from core.state import Trial
 from tproxy import health
 from tproxy.config import DEFAULTS, Error, safe_executable, safe_file
 from tproxy.runtime import Runtime, atomic, number
 
 DEVICE = Path("/etc/transparent-proxy/device.json")
+GATE_SETTINGS = Path("/etc/transparent-proxy/settings.json")
 STATE = Path("/var/lib/transparent-proxy")
 WORKER = "/usr/local/lib/transparent-proxy/core/worker.py"
 SERVICE, BACKEND = "tproxy.service", "tproxy-core.service"
@@ -39,7 +40,8 @@ class Capture(Runtime):
         checks = self.device.get("checks", {})
         values = dict(DEFAULTS, state_dir=str(STATE), listen_port=capture["tproxy_port"],
                       capture_mark=int(capture["mark"], 16), bypass_mark=int(capture["bypass_mark"], 16),
-                      nft_table="tproxy_capture", route_table=10601, rule_priority=10601,
+                      nft_table="tproxy_capture", route_table=capture["route_table"],
+                      rule_priority=capture["rule_priority"],
                       lease_seconds=capture["lease_seconds"], interval_seconds=min(5, capture["lease_seconds"] // 3),
                       local_checks=list(checks.get("local", [])), public_checks=list(checks.get("public", [])))
         super().__init__(values, DEVICE)
@@ -78,6 +80,9 @@ class System:
         expected = device.get("expect", {}).get("hostname")
         if expected is not None and os.uname().nodename != expected:
             raise Error("Device configuration belongs to another host")
+        # The gate drops proxied and direct traffic that does not carry its marks.
+        if GATE_SETTINGS.exists() and any(device["capture"][k] != v for k, v in GATE_MARKS.items()):
+            raise Error("Capture marks differ from the egress gate")
         from core.installation import verify_install
         verify_install()
         for unit in (SERVICE, BACKEND):

@@ -128,3 +128,64 @@ class V2Tests(unittest.TestCase):
                 controller.render_config(direct_source(), device)
             with self.subTest(version=version), self.assertRaises(ValueError):
                 render_nft.render(device)
+
+
+def load_host_lock():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("v2_tested_host_lock", ROOT / "platforms/linux/guard/host_lock.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class RoutingAndGateTests(unittest.TestCase):
+    def test_policy_routing_identifiers_are_configurable(self):
+        from core.config import CAPTURE_DEFAULTS
+        defaults = validate_v2(minimal_device())["capture"]
+        self.assertEqual((defaults["route_table"], defaults["rule_priority"]), (10601, 10601))
+        self.assertEqual((CAPTURE_DEFAULTS["route_table"], CAPTURE_DEFAULTS["rule_priority"]), (10601, 10601))
+        custom = validate_v2(dict(minimal_device(), capture={"route_table": 20601, "rule_priority": 20601}))
+        self.assertEqual((custom["capture"]["route_table"], custom["capture"]["rule_priority"]), (20601, 20601))
+        self.assertEqual(validate_v2(custom), custom)
+        for capture in ({"route_table": 0}, {"route_table": 253}, {"route_table": 254}, {"route_table": 255},
+                        {"route_table": 2 ** 32}, {"route_table": True}, {"route_table": "10601"},
+                        {"rule_priority": 0}, {"rule_priority": 32766}, {"rule_priority": 32767},
+                        {"rule_priority": False}):
+            with self.subTest(capture=capture), self.assertRaises(ValueError):
+                validate_v2(dict(minimal_device(), capture=capture))
+
+    def test_capture_runtime_uses_configured_policy_routing(self):
+        from core import worker
+        rt = worker.Capture(dict(minimal_device(), capture={"route_table": 20601, "rule_priority": 20602}))
+        self.assertEqual((rt.c["route_table"], rt.c["rule_priority"]), (20601, 20602))
+        rt = worker.Capture(minimal_device())
+        self.assertEqual((rt.c["route_table"], rt.c["rule_priority"]), (10601, 10601))
+
+    def test_default_marks_are_the_marks_the_bundled_gate_accepts(self):
+        from core.config import GATE_MARKS
+        self.assertEqual({key: validate_v2(minimal_device())["capture"][key] for key in GATE_MARKS}, GATE_MARKS)
+        rules = load_host_lock().render({"proxy_ips": ["203.0.113.10"], "proxy_port": 20443})
+        for key, mark in GATE_MARKS.items():
+            with self.subTest(key=key):
+                self.assertIn(f"meta mark {mark}", rules)
+
+    def test_preflight_refuses_marks_the_gate_would_drop(self):
+        import tempfile
+        from core import worker
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TPROXY_TEST_ARTIFACTS")) as temp:
+            settings = Path(temp) / "settings.json"
+            settings.write_text("{}")
+            custom = validate_v2(dict(minimal_device(), capture={"mark": "0x7201"}))
+            default = validate_v2(minimal_device())
+            reached = RuntimeError("installation checks reached")
+            with patch.object(worker, "GATE_SETTINGS", settings), \
+                    patch("core.installation.verify_install", side_effect=reached):
+                with self.assertRaisesRegex(worker.Error, "^Capture marks differ from the egress gate$"):
+                    worker.System(worker.Capture(custom)).preflight(custom)
+                with self.assertRaisesRegex(RuntimeError, "^installation checks reached$"):
+                    worker.System(worker.Capture(default)).preflight(default)
+            settings.unlink()
+            with patch.object(worker, "GATE_SETTINGS", settings), \
+                    patch("core.installation.verify_install", side_effect=reached):
+                with self.assertRaisesRegex(RuntimeError, "^installation checks reached$"):
+                    worker.System(worker.Capture(custom)).preflight(custom)

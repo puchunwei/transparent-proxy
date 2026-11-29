@@ -10,7 +10,15 @@ CAPTURE_DEFAULTS = {
     "scope": "all", "mark": "0x6101", "bypass_mark": "0x6102", "tproxy_mark": "0x6103",
     "dns_ct_mark": "0x619d", "tproxy_port": 12346, "canary_uid": 61001,
     "lease_seconds": 45, "divert_port": 19681, "exclude_uid": 505, "exclude_gid": 28793,
+    "route_table": 10601, "rule_priority": 10601,
 }
+# The bundled egress gate (platforms/linux/guard/host_lock.py) accepts traffic by these
+# marks. The defaults match it and the legacy deployment, so components can be replaced
+# one at a time; a capture using other marks behind that gate would lose connectivity.
+GATE_MARKS = {"mark": "0x6101", "bypass_mark": "0x6102", "tproxy_mark": "0x6103"}
+# Kernel-reserved policy routing: tables 253-255 (default, main, local); rule
+# priorities 0, 32766 and 32767 hold the built-in lookups.
+RESERVED_ROUTE_TABLES = (253, 254, 255)
 DNS_PORT = 29753
 PRIVATE = tuple(ipaddress.IPv4Network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 # Same limits as the runtime health supervisor; local failures withdraw capture,
@@ -125,6 +133,9 @@ def validate_v2(device):
     for key in ("canary_uid", "exclude_uid", "exclude_gid"):
         number(capture[key], 1, 0xfffffffe)
     number(capture["lease_seconds"], 15, 3600)
+    if number(capture["route_table"], 1, 0xffffffff) in RESERVED_ROUTE_TABLES:
+        raise ValueError("Reserved policy routing table")
+    number(capture["rule_priority"], 1, 32765)
     normalized["capture"] = capture
     ports = [capture["tproxy_port"], capture["divert_port"]]
 

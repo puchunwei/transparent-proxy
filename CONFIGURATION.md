@@ -11,6 +11,7 @@ The minimal v2 document is `{"schema_version":2,"backend":"direct"}`. Create it 
 | `capture.tproxy_port`, `capture.divert_port`, `dns.port` | Distinct listener ports from 1 through 65535 |
 | `capture.canary_uid`, `capture.exclude_uid`, `capture.exclude_gid` | Nonzero numeric IDs. The latter two identify the v2 diversion exemptions |
 | `capture.lease_seconds` | 15 through 3600 seconds, default 45 |
+| `capture.route_table`, `capture.rule_priority` | Policy routing table (1 through 4294967295 except 253 to 255) and rule priority (1 through 32765), both default 10601 |
 | `dns.internal_resolvers`, `dns.lease_resolvers` | Each contains 1 to 16 distinct RFC 1918 IPv4 addresses. Their sets must match exactly |
 | `gateway.destinations` | 1 to 64 distinct objects with an RFC 1918 IPv4 `address` and TCP `port`. Port 53 is reserved for DNS |
 | `checks.local` | Up to 8 distinct HTTP(S) URLs on `localhost` or a loopback address, without credentials, query or fragment. Repeated local failures withdraw capture |
@@ -18,6 +19,8 @@ The minimal v2 document is `{"schema_version":2,"backend":"direct"}`. Create it 
 | `expect.hostname` | Host name that must match the machine before `tproxy up` starts a trial. Cleanup and `tproxy off` ignore it |
 
 The validator rejects unknown fields. The defaults and complete synthetic inputs are available in the repository. [Defaults](core/config.py) · [Direct](examples/device.v2.minimal.json) · [Host DNS](examples/device.v2.host-dns.json) · [Gateway](examples/device.v2.gateway.json)
+
+The default marks, listener ports and policy routing identifiers match the legacy deployment on purpose, so its components can be replaced one at a time. The trial preflight refuses to start while any of those resources is still in use. The bundled egress gate accepts traffic carrying `capture.mark`, `capture.bypass_mark` and `capture.tproxy_mark` only at their defaults; when `/etc/transparent-proxy/settings.json` exists, `tproxy up` refuses other values for these three marks.
 
 ## Inputs and outputs
 
