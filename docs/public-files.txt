@@ -1,3 +1,5 @@
+.github/workflows/ci.yml
+.github/workflows/release.yml
 .gitignore
 CONFIGURATION.md
 DESIGN.md
@@ -23,6 +25,7 @@ core/observe/service.py
 core/observe/test_events.py
 core/observe/test_service.py
 core/policy.py
+core/release.py
 core/state.py
 core/supervise.py
 core/upgrade.py
@@ -32,6 +35,7 @@ docs/deploy-host.md
 docs/migration.md
 docs/public-files.txt
 docs/quickstart.md
+docs/superpowers/specs/2026-11-29-release-upgrade-design.md
 docs/troubleshooting.md
 examples/device.v2.gateway.json
 examples/device.v2.host-dns.json
@@ -89,9 +93,11 @@ review_tests/test_install_manifest.py
 review_tests/test_lifecycle.py
 review_tests/test_migrate.py
 review_tests/test_public_tree.py
+review_tests/test_release.py
 review_tests/test_upgrade.py
 review_tests/test_v2.py
 run-tests.sh
+scripts/build-release.py
 systemd/docker.service.d/50-tproxy-gate.conf
 systemd/tproxy-audit.service
 systemd/tproxy-boot.service
@@ -123,4 +129,3 @@ tproxy/namespace_guard.py
 tproxy/observe.py
 tproxy/runtime.py
 tproxy/service.py
-upgrade.sh

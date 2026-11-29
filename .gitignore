@@ -14,3 +14,4 @@ golden.live.json
 !/examples/device.v2.*.json
 /policies/*
 !/policies/policy.example.json
+dist/

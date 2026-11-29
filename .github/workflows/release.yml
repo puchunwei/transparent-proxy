@@ -1,0 +1,43 @@
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Check the tag
+        id: tag
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          version="${tag#v}"
+          echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' || { echo "Bad tag $tag"; exit 1; }
+          grep -qx "version = \"$version\"" pyproject.toml || { echo "pyproject.toml version differs from $tag"; exit 1; }
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "$tag is not on main"; exit 1; }
+          case "$version" in *-*) pre=true ;; *) pre=false ;; esac
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$pre" >> "$GITHUB_OUTPUT"
+      - name: Public suites
+        run: |
+          umask 0022
+          # A scratch directory without group- or world-writable ancestors; any skipped test fails the run.
+          export TPROXY_TEST_ARTIFACTS="$HOME/tproxy-test-artifacts"
+          mkdir -m 700 -p "$TPROXY_TEST_ARTIFACTS"
+          ./run-tests.sh
+      - name: Build
+        run: python3 scripts/build-release.py "${{ steps.tag.outputs.version }}" dist
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags="--verify-tag --title ${GITHUB_REF_NAME} --notes-from-tag"
+          if [ "${{ steps.tag.outputs.prerelease }}" = true ]; then flags="$flags --prerelease"; else flags="$flags --latest"; fi
+          gh release create "$GITHUB_REF_NAME" $flags dist/*

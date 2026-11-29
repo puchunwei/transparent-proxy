@@ -89,7 +89,8 @@ def parser():
     common.add_argument("--prefix", type=Path, default=argparse.SUPPRESS)
     result = SafeParser(prog="tproxy", parents=[common])
     commands = result.add_subparsers(dest="action", required=True)
-    for name in ("doctor", "init", "render", "migrate-config", "maintenance", "up", "commit", "enable", "disable", "off", "uninstall"):
+    for name in ("doctor", "init", "render", "migrate-config", "maintenance", "up", "commit", "enable", "disable", "off",
+                 "upgrade", "uninstall"):
         command = commands.add_parser(name, parents=[common])
         if name == "doctor":
             command.add_argument("--dependencies-only", action="store_true")
@@ -110,6 +111,23 @@ def parser():
             command.add_argument("--write", type=Path, metavar="NEW_V2_DEVICE")
         elif name == "up":
             command.add_argument("--trial", default="10m")
+        elif name == "upgrade":
+            mode = command.add_mutually_exclusive_group()
+            mode.add_argument("--version", dest="release", metavar="TAG",
+                              help="install this published release (vX.Y.Z, prereleases too); default: latest")
+            mode.add_argument("--from", dest="source", type=Path, metavar="CHECKOUT",
+                              help="install a local checkout instead of a published release")
+            mode.add_argument("--status", action="store_true", help="print the latest upgrade result")
+            mode.add_argument("--recover", action="store_true",
+                              help="restore the previous release after an interrupted upgrade")
+            command.add_argument("--dry-run", action="store_true", help="list the files that would change")
+            site = command.add_mutually_exclusive_group()
+            site.add_argument("--check", metavar="COMMAND",
+                              help="replace the configured site acceptance command for this run")
+            site.add_argument("--no-site-check", action="store_true",
+                              help="skip the configured site acceptance command for this run")
+            command.add_argument("--check-timeout", type=int, metavar="SECONDS")
+            command.add_argument("--no-follow", action="store_true", help="return once the upgrade service started")
         elif name == "uninstall":
             command.add_argument("--purge", action="store_true")
             command.add_argument("--dry-run", action="store_true")
@@ -192,6 +210,17 @@ def main(argv=None):
             info["ok"] = sys.platform == "linux" and all(info.get("dependencies", {}).values())
             print(canonical(info))
             return int(not info["ok"])
+        elif args.action == "upgrade":
+            if prefix != Path("/"):
+                raise ValueError("Upgrades apply to the installed system")
+            from core import upgrade
+            if (args.status or args.recover) and (args.dry_run or args.check or args.no_site_check
+                                                  or args.check_timeout or args.no_follow):
+                raise ValueError("--status and --recover take no other options")
+            return upgrade.command(source=args.source, version=args.release, check=args.check,
+                                   skip_check=args.no_site_check, check_timeout=args.check_timeout,
+                                   dry_run=args.dry_run, show_status=args.status, recover_only=args.recover,
+                                   no_follow=args.no_follow)
         elif args.action == "uninstall":
             from core.installation import uninstall
             info = uninstall(prefix=prefix, purge=args.purge, dry_run=args.dry_run)

@@ -1,8 +1,9 @@
 """Replace the installed release in place and roll back automatically if it does not come up healthy.
 
-Run upgrade.sh as root from the checkout of the new release. The foreground step verifies the
-installed release, stages both releases under the state directory and starts a transient
-systemd service that performs the upgrade, so a lost terminal does not interrupt it:
+Run `tproxy upgrade` as root (core/release.py fetches a published release; --from takes a local
+checkout). The foreground step verifies the installed release, stages both releases under the state
+directory and starts a transient systemd service that performs the upgrade, so a
+lost terminal does not interrupt it:
 
 1. With the operator lock held, check that capture is either stopped or a committed, healthy
    authorization of the installed device (and of the pinned device when durable).
@@ -13,7 +14,7 @@ systemd service that performs the upgrade, so a lost terminal does not interrupt
    services and an optional site command. Any failure restores the previous files and capture.
 
 Progress and the result are kept in /var/lib/transparent-proxy/upgrades/ID/status.json and the
-journal of tproxy-upgrade-ID.service; `upgrade.sh --status` prints the latest result.
+journal of tproxy-upgrade-ID.service; `tproxy upgrade --status` prints the latest result.
 """
 import argparse
 import contextlib
@@ -53,6 +54,8 @@ START_ATTEMPTS = 3
 
 
 SERVICE = {"active": False}
+# Modules the upgrade service imports: itself, the installer and their package markers.
+MANAGER = ("core/__init__.py", "core/installation.py", "core/upgrade.py", "core/release.py")
 
 
 class Refused(Exception):
@@ -147,7 +150,8 @@ class Journal:
             self.value = json.loads(self.path.read_bytes())
         except FileNotFoundError:
             self.value = {"id": plan["id"], "steps": [], "old_release": pin(plan["old"]),
-                          "new_release": pin(plan["new"])}
+                          "new_release": pin(plan["new"]), "source": plan.get("source"),
+                          "site_check": "configured" if plan.get("check") else plan.get("site_check", "none")}
         self.value["state"] = "running"
         save(self.path, self.value)
 
@@ -544,14 +548,15 @@ def prune(root, keep=KEEP):
 
 
 def prepare(host, prefix="/", source=inst.SOURCE, state=STATE, check=None, check_timeout=600, dry_run=False,
-            smoke=None):
+            smoke=None, origin=None):
     """Stage an upgrade from a checkout; returns (plan, directory or None)."""
     old_records, old_contents = inst.installed_release(prefix)
     sources, modes = checkout_release(source)
     new_records = inst.release_records(sources, modes)
     changes = summary(old_records, new_records)
     plan = {"old": old_records, "new": new_records, "changes": changes,
-            "old_release": pin(old_records), "new_release": pin(new_records)}
+            "old_release": pin(old_records), "new_release": pin(new_records),
+            "source": origin or {"type": "checkout", "path": str(source)}}
     if old_records == new_records:
         return dict(plan, unchanged=True), None
     for name in changes["removed"]:
@@ -565,17 +570,20 @@ def prepare(host, prefix="/", source=inst.SOURCE, state=STATE, check=None, check
     os.chmod(root, 0o700)
     with upgrade_lock(state, blocking=False):
         if any(status(path)["state"] not in FINAL for path in root.iterdir() if path.is_dir()):
-            raise Refused("An earlier upgrade has not finished; see upgrade.sh --status")
+            raise Refused("An earlier upgrade has not finished; see tproxy upgrade --status")
         prune(root)
         plan["id"] = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + uuid.uuid4().hex[:6]
-        plan.update(check=check, check_timeout=check_timeout, created=round(time.time(), 3))
+        plan.update(check=check, check_timeout=check_timeout, created=round(time.time(), 3),
+                    site_check="configured" if check else "none")
         directory = root / plan["id"]
         directory.mkdir(mode=0o700)
         old_modes = {name: record["mode"] for name, record in old_records.items() if name != inst.LINK}
         write_tree(directory / "release", sources, modes)
         write_tree(directory / "backup", old_contents, old_modes)
-        # The service runs this manager, not the target's: an older target may not contain one.
-        write_tree(directory / "manager", *checkout_release(inst.SOURCE))
+        # The service runs the manager that prepared the plan (an older target may not contain one).
+        # It is copied from its own library, a checkout or the installed runtime alike.
+        manager = {f"{inst.LIB}/{name}": inst._regular(inst.SOURCE / name, owned=False)[0] for name in MANAGER}
+        write_tree(directory / "manager", manager, dict.fromkeys(manager, 0o644))
         (smoke or smoke_test)(directory / "release" / inst.LIB)
         save(directory / "plan.json", plan)
         return plan, directory
@@ -634,67 +642,107 @@ def pending(state=STATE):
     return directory
 
 
-def main(argv=None):
-    argv = sys.argv[1:] if argv is None else argv
-    if argv[:1] == ["run"] and len(argv) == 2:
-        return run(argv[1])
-    parser = argparse.ArgumentParser(prog="upgrade.sh", description=__doc__.split("\n\n")[0])
-    group = parser.add_mutually_exclusive_group()
-    group.add_argument("--dry-run", action="store_true", help="show what would change")
-    group.add_argument("--status", action="store_true", help="print the latest upgrade result")
-    group.add_argument("--recover", action="store_true",
-                       help="restore the previous release after an interrupted upgrade")
-    parser.add_argument("--check", metavar="COMMAND",
-                        help="site acceptance command run as root after the built-in checks; non-zero rolls back")
-    parser.add_argument("--check-timeout", type=int, default=600, metavar="SECONDS")
-    parser.add_argument("--no-follow", action="store_true", help="return after starting the upgrade service")
-    parser.add_argument("--source", type=Path, default=inst.SOURCE, metavar="CHECKOUT",
-                        help="install the release in this checkout instead of this one (for example to go back)")
-    args = parser.parse_args(argv)
+SETTINGS = Path("/etc/transparent-proxy/upgrade.json")
+DOWNLOADS = STATE / "downloads"
+
+
+def settings(path=SETTINGS):
+    """Host upgrade settings; {} when the file is absent."""
+    from tproxy.config import Error, safe_file
+    if not os.path.lexists(path):
+        return {}
+    try:
+        safe_file(path, private=True)
+        value = json.loads(Path(path).read_bytes())
+    except (Error, ValueError, OSError) as error:
+        raise Refused("Unsafe or invalid " + str(path) + ": " + reason(error)) from error
+    if not isinstance(value, dict) or set(value) - {"repository", "check", "check_timeout"}:
+        raise Refused("Unknown settings in " + str(path))
+    check = value.get("check")
+    if check is not None and (not isinstance(check, list) or not check or
+                              not all(isinstance(arg, str) for arg in check) or not Path(check[0]).is_absolute()):
+        raise Refused("upgrade.json check must be a list starting with an absolute command")
+    timeout = value.get("check_timeout", 600)
+    if type(timeout) is not int or not 10 <= timeout <= 3600:
+        raise Refused("upgrade.json check_timeout must be 10 to 3600 seconds")
+    if "repository" in value and not isinstance(value["repository"], str):
+        raise Refused("upgrade.json repository must be OWNER/NAME")
+    return value
+
+
+def site_check(configured, check, skip, check_timeout):
+    """The site check command and timeout for this run."""
+    if check is not None:
+        argv = shlex.split(check)
+        if not argv or not Path(argv[0]).is_absolute():
+            raise Refused("The site check needs an absolute command path")
+        return argv, check_timeout or configured.get("check_timeout", 600)
+    if skip:
+        return None, None
+    return configured.get("check"), check_timeout or configured.get("check_timeout", 600)
+
+
+def command(source=None, version=None, check=None, skip_check=False, check_timeout=None,
+            dry_run=False, show_status=False, recover_only=False, no_follow=False, out=print, download=None,
+            settings_path=SETTINGS):
+    """tproxy upgrade; returns the process exit code."""
     if os.geteuid() != 0:
-        parser.exit(1, "upgrade.sh: run as root\n")
-    if args.status:
+        print("tproxy upgrade: run as root", file=sys.stderr)
+        return 1
+    if show_status:
         directory = latest()
-        print(json.dumps(status(directory) if directory else {"state": "none"}, indent=2, sort_keys=True))
+        out(json.dumps(status(directory) if directory else {"state": "none"}, indent=2, sort_keys=True))
         return 0
-    if args.recover:
+    if recover_only:
         return recover_command()
     try:
-        check = shlex.split(args.check) if args.check else None
-        if check and not Path(check[0]).is_absolute():
-            raise Refused("The site check needs an absolute command path")
+        configured = settings(settings_path)
+        argv, timeout = site_check(configured, check, skip_check, check_timeout)
         if pending():
-            raise Refused("An earlier upgrade has not finished; see upgrade.sh --status or --recover")
-        if not args.source.is_absolute() or not args.source.is_dir():
-            raise Refused("The source needs an absolute checkout directory")
-        plan, directory = prepare(Host(), source=args.source, check=check, check_timeout=args.check_timeout,
-                                  dry_run=args.dry_run)
-    except (Refused, ValueError, OSError, subprocess.SubprocessError) as error:
-        parser.exit(1, "upgrade.sh: refused: " + reason(error) + "\n")
-    view = {key: plan[key] for key in ("changes", "old_release", "new_release")}
+            raise Refused("An earlier upgrade has not finished; see tproxy upgrade --status or --recover")
+        if source is not None:
+            source = Path(os.path.abspath(source))
+            if not source.is_dir():
+                raise Refused("The source needs a checkout directory")
+            origin = {"type": "checkout", "path": str(source)}
+        else:
+            from core import release
+            if "repository" not in configured:
+                raise Refused("Set repository (OWNER/NAME) in " + str(settings_path) + " to install releases")
+            source, origin = (download or release.download)(configured["repository"], version, DOWNLOADS)
+        plan, directory = prepare(Host(), source=source, check=argv, check_timeout=timeout, dry_run=dry_run,
+                                  origin=origin)
+        if directory is not None and argv is None:
+            plan["site_check"] = "skipped" if skip_check else "none"
+            save(directory / "plan.json", plan)
+    except (Refused, ValueError, OSError, SyntaxError, subprocess.SubprocessError) as error:
+        print("tproxy upgrade: refused: " + reason(error), file=sys.stderr)
+        return 1
+    view = {key: plan[key] for key in ("changes", "old_release", "new_release", "source")}
     if directory is None:
-        print(json.dumps(dict(view, unchanged=bool(plan.get("unchanged")), dry_run=args.dry_run), indent=2,
-                         sort_keys=True))
+        out(json.dumps(dict(view, unchanged=bool(plan.get("unchanged")), dry_run=dry_run), indent=2, sort_keys=True))
         return 0
     try:
         unit = launch(directory)
     except (OSError, subprocess.SubprocessError) as error:
-        Journal(directory, plan).finish("refused", error="Upgrade service did not start: " + reason(error))
+        Journal(directory, plan, lambda *a, **k: None).finish(
+            "refused", error="Upgrade service did not start: " + reason(error))
+        print("tproxy upgrade: the upgrade service did not start", file=sys.stderr)
         return 1
-    print(json.dumps(dict(view, id=plan["id"], unit=unit), indent=2, sort_keys=True), flush=True)
-    if args.no_follow:
+    out(json.dumps(dict(view, id=plan["id"], unit=unit), indent=2, sort_keys=True), flush=True)
+    if no_follow:
         return 0
     try:
-        value = follow(directory, unit, 3600)
+        value = follow(directory, unit, 3600, out=out)
     except KeyboardInterrupt:
-        print("The upgrade continues in " + unit + "; check it with upgrade.sh --status", file=sys.stderr)
+        print("The upgrade continues in " + unit + "; check it with tproxy upgrade --status", file=sys.stderr)
         return 130
     if value["state"] == "interrupted" and status(directory)["state"] == "staged":
         # The service exited before it took the lock: nothing was changed.
         value = Journal(directory, plan, lambda *a, **k: None).finish(
             "refused", error="Upgrade service exited before starting; see journalctl -u " + unit)
     release = value.get("new_release") if value["state"] == "upgraded" else value.get("old_release")
-    print(json.dumps({"result": value["state"], "installed_release": release}, sort_keys=True))
+    out(json.dumps({"result": value["state"], "installed_release": release}, sort_keys=True))
     return 0 if value["state"] == "upgraded" else 1
 
 
@@ -704,7 +752,7 @@ def recover_command():
         print(json.dumps({"recovered": False, "reason": "no unfinished upgrade"}))
         return 0
     if running("tproxy-upgrade-" + directory.name):
-        print("upgrade.sh: the upgrade service is still running", file=sys.stderr)
+        print("tproxy upgrade: the upgrade service is still running", file=sys.stderr)
         return 1
     with upgrade_lock(STATE, blocking=False):
         state = recover(directory, Host())
@@ -729,4 +777,7 @@ def run(identifier):
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # Only the transient service enters here; operators use tproxy upgrade.
+    if len(sys.argv) != 3 or sys.argv[1] != "run":
+        sys.exit("Use tproxy upgrade")
+    raise SystemExit(run(sys.argv[2]))

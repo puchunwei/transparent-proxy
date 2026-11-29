@@ -73,14 +73,24 @@ To opt into event sampling, add `"logging": {"enabled": true}` when preparing th
 
 ## Upgrade in place
 
-To move an installed host to a newer release, run `upgrade.sh` as root from the new checkout. It refuses a running trial; durable capture or stopped capture can be upgraded. `--dry-run` lists the changed files.
+Releases are published on GitHub as `transparent-proxy-VERSION.tar.gz` with a `.sha256` file. To install them, register the repository, and optionally the site's acceptance command, in `/etc/transparent-proxy/upgrade.json` (root-owned, mode 0600):
 
-```sh
-./upgrade.sh --dry-run
-./upgrade.sh --check /root/tproxy-site/acceptance.sh
-./upgrade.sh --status
+```json
+{"repository": "OWNER/transparent-proxy", "check": ["/root/tproxy-site/acceptance.sh"], "check_timeout": 900}
 ```
 
-The upgrade runs in a transient `tproxy-upgrade-ID.service`, so a closed terminal does not interrupt it. It stops only the capture services, replaces the files, reloads systemd and starts capture through the durable startup path. The egress gate, the Docker network service and Docker stay up; the gate's rules are reapplied in one transaction when they change. Capture, the DNS lease, the configured listeners, a fresh egress audit sample and services that stay up without restarting for 15 seconds must all pass, followed by the optional `--check` command (absolute path, run as root, output discarded, `TPROXY_RELEASE` holds the new release digest). Any failure, or a stop request, restores the previous files and restarts the previous capture. During the switch the host has no transparent capture for a few seconds and the gate keeps blocking native traffic. Records are kept under `/var/lib/transparent-proxy/upgrades/`. If the host restarts during an upgrade, run `upgrade.sh --recover` from any checkout to restore the previous release. To return to an earlier release later, run `upgrade.sh --source /path/to/that/checkout`; the same checks and rollback apply.
+```sh
+"$T" upgrade --dry-run           # files that would change
+"$T" upgrade                     # latest stable release
+"$T" upgrade --version v0.3.0    # a specific release, also a prerelease or an older one
+"$T" upgrade --from /path/repo   # a local checkout (development or when GitHub is unreachable)
+"$T" upgrade --status
+```
+
+The archive's SHA-256 must match the published checksum, and only regular files and directories are unpacked, into `/var/lib/transparent-proxy/downloads/`. A failed download changes nothing. A running trial is refused; durable capture or stopped capture can be upgraded.
+
+The upgrade runs in a transient `tproxy-upgrade-ID.service`, so a closed terminal does not interrupt it. It stops only the capture services, replaces the files, reloads systemd and starts capture through the durable startup path. The egress gate, the Docker network service and Docker stay up; the gate's rules are reapplied in one transaction when they change. Capture, the DNS lease, the configured listeners, a fresh egress audit sample and services that stay up without restarting for 15 seconds must all pass, followed by the configured `check` (run as root, output discarded, `TPROXY_RELEASE` holds the new release digest and `TPROXY_UPGRADE_DIR` the upgrade's private directory). `--check COMMAND` replaces it for one run and `--no-site-check` skips it, which the result records. Any failure, or a stop request, restores the previous files and restarts the previous capture. During the switch the host has no transparent capture for a few seconds and the gate keeps blocking native traffic. Records are kept under `/var/lib/transparent-proxy/upgrades/` and name the release or checkout installed. If the host restarts during an upgrade, run `"$T" upgrade --recover` to restore the previous release.
+
+Maintainers publish by setting `version` in `pyproject.toml`, committing to `main` and pushing a `vX.Y.Z` tag (`vX.Y.Z-rc1` for a prerelease). The release workflow refuses a tag that is not on `main` or does not match the version, runs the public suites, builds with `scripts/build-release.py` and creates the release.
 
 To retire capture and its durable intent, run `"$T" off`, verify original connectivity, then `"$T" uninstall --dry-run`. The normal uninstall preserves private configuration. Redistribute the public project with its [MIT license](../LICENSE) and keep your credentials, real device, renders, audit records and operational logs in your own private storage.

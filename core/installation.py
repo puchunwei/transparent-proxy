@@ -36,7 +36,7 @@ MODULES = (
     "platforms/linux/guard/recovery.py",
     "tproxy/__init__.py", "tproxy/config.py", "tproxy/runtime.py",
     "tproxy/health.py", "tproxy/doctor.py", "tproxy/observe.py",
-    "tproxy/namespace_guard.py", "tproxy/service.py", "core/upgrade.py",
+    "tproxy/namespace_guard.py", "tproxy/service.py", "core/upgrade.py", "core/release.py",
 )
 UNITS = ("tproxy.service", "tproxy-core.service", "tproxy-observe.service",
          "tproxy-gate.service", "tproxy-bootstrap.service", "tproxy-dns.service",
@@ -269,7 +269,7 @@ def install(prefix="/", dry_run=False):
             records[name] = _record(data, 0o755 if source == "cli.py" else 0o644)
         if prior and prior["files"]:
             if prior["files"] != records:
-                raise InstallationError("Installed release differs; replace it with upgrade.sh")
+                raise InstallationError("Installed release differs; replace it with tproxy upgrade")
             return {"installed": True, "changed": False, "dry_run": dry_run}
         for name in records:
             if _present(_path(root, name)):

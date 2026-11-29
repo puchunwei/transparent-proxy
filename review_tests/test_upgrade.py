@@ -317,7 +317,7 @@ class ReplaceRelease(Fixture):
     def test_install_still_refuses_and_verification_accepts_a_prior_file_set(self):
         sources, modes = self.release((WORKER,))
         with patch.object(inst, "SOURCE", self.base / ("r-1" + "release 2")):
-            with self.assertRaisesRegex(inst.InstallationError, "upgrade.sh"):
+            with self.assertRaisesRegex(inst.InstallationError, "tproxy upgrade"):
                 inst.install(self.prefix)
         # A release without one of today's modules is still a verifiable release.
         smaller = {name: data for name, data in sources.items() if not name.endswith("core/upgrade.py")}
@@ -379,7 +379,7 @@ class Payload(unittest.TestCase):
     def test_manager_is_installed_and_launched_from_the_checkout(self):
         root = Path(__file__).resolve().parents[1]
         self.assertIn(f"{inst.LIB}/core/upgrade.py", inst.FILES)
-        self.assertIn('core/upgrade.py" "$@"', (root / "upgrade.sh").read_text())
+        
         compile(upgrade.OPERATIONS, "operations", "exec")
         sources, modes = upgrade.checkout_release(root)
         self.assertTrue(inst._release_names(inst.release_records(sources, modes)))

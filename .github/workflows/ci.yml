@@ -1,0 +1,22 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Public suites
+        run: |
+          umask 0022
+          # A scratch directory without group- or world-writable ancestors; any skipped test fails the run.
+          export TPROXY_TEST_ARTIFACTS="$HOME/tproxy-test-artifacts"
+          mkdir -m 700 -p "$TPROXY_TEST_ARTIFACTS"
+          ./run-tests.sh
