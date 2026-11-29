@@ -25,6 +25,7 @@ core/observe/test_service.py
 core/policy.py
 core/state.py
 core/supervise.py
+core/upgrade.py
 core/worker.py
 docs/compatibility.md
 docs/deploy-host.md
@@ -88,6 +89,7 @@ review_tests/test_install_manifest.py
 review_tests/test_lifecycle.py
 review_tests/test_migrate.py
 review_tests/test_public_tree.py
+review_tests/test_upgrade.py
 review_tests/test_v2.py
 run-tests.sh
 systemd/docker.service.d/50-tproxy-gate.conf
@@ -121,3 +123,4 @@ tproxy/namespace_guard.py
 tproxy/observe.py
 tproxy/runtime.py
 tproxy/service.py
+upgrade.sh

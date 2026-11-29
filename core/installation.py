@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import stat
 import subprocess
 import sys
@@ -35,7 +36,7 @@ MODULES = (
     "platforms/linux/guard/recovery.py",
     "tproxy/__init__.py", "tproxy/config.py", "tproxy/runtime.py",
     "tproxy/health.py", "tproxy/doctor.py", "tproxy/observe.py",
-    "tproxy/namespace_guard.py", "tproxy/service.py",
+    "tproxy/namespace_guard.py", "tproxy/service.py", "core/upgrade.py",
 )
 UNITS = ("tproxy.service", "tproxy-core.service", "tproxy-observe.service",
          "tproxy-gate.service", "tproxy-bootstrap.service", "tproxy-dns.service",
@@ -52,6 +53,10 @@ LEGACY_UNITS = (
 DROPINS = ("docker.service.d/50-tproxy-gate.conf",)
 FILES = {**{f"{LIB}/{m}": m for m in MODULES},
          **{f"etc/systemd/system/{u}": f"systemd/{u}" for u in UNITS + DROPINS}}
+# Names any release of this product may install; an in-place upgrade accepts a prior release
+# whose file set differs from this one only within these names.
+INSTALLABLE = re.compile(re.escape(LIB) + r"/(?:[a-z0-9_]+/)*[a-z0-9_]+\.py|etc/systemd/system/(?:"
+                         r"tproxy[a-z0-9-]*\.(?:service|timer)|[a-z0-9-]+\.service\.d/[0-9]{2}-tproxy[a-z0-9-]*\.conf)")
 
 
 class InstallationError(ValueError):
@@ -156,7 +161,12 @@ def _identity(root):
     return {"uid": os.geteuid(), "device": info.st_dev, "inode": info.st_ino}
 
 
-def _load(root):
+def _release_names(files):
+    return (files.get(LINK) == {"target": LINK_TARGET} and f"{LIB}/cli.py" in files and
+            all(isinstance(name, str) and INSTALLABLE.fullmatch(name) for name in files if name != LINK))
+
+
+def _load(root, release=False):
     path = _path(root, MANIFEST)
     if not _present(path):
         return None
@@ -167,7 +177,8 @@ def _load(root):
         m = json.loads(raw)
         valid = (mode == 0o600 and set(m) - {"directories"} == {"schema", "product", "identity", "files", "config"} and
                  m["schema"] == 1 and m["product"] == PRODUCT and m["identity"] == _identity(root) and
-                 isinstance(m["files"], dict) and set(m["files"]) in (set(), set(FILES) | {LINK}) and
+                 isinstance(m["files"], dict) and (set(m["files"]) in (set(), set(FILES) | {LINK}) or
+                                                   release and _release_names(m["files"])) and
                  isinstance(m["config"], dict) and not set(m["config"]) - {CONFIG, GATE_SETTINGS})
     except (TypeError, ValueError, KeyError):
         valid = False
@@ -211,8 +222,9 @@ def _verify(root, files):
 
 
 def verify_install(prefix="/"):
+    # Any hash-verified release may run; install and uninstall still require this release's file set.
     with _lock(prefix) as root:
-        manifest = _load(root)
+        manifest = _load(root, release=True)
         if not manifest or not manifest["files"]:
             raise InstallationError("Installed runtime required")
         _check_library(root, manifest["files"])
@@ -257,7 +269,7 @@ def install(prefix="/", dry_run=False):
             records[name] = _record(data, 0o755 if source == "cli.py" else 0o644)
         if prior and prior["files"]:
             if prior["files"] != records:
-                raise InstallationError("Installed release differs; uninstall it before replacing it")
+                raise InstallationError("Installed release differs; replace it with upgrade.sh")
             return {"installed": True, "changed": False, "dry_run": dry_run}
         for name in records:
             if _present(_path(root, name)):
@@ -289,6 +301,93 @@ def install(prefix="/", dry_run=False):
                     directory.rmdir()
                 raise
         return {"installed": not dry_run, "changed": True, "dry_run": dry_run, "files": sorted(records)}
+
+
+def release_records(sources, modes):
+    """Manifest records for a release given its installed names, contents and modes."""
+    return {LINK: {"target": LINK_TARGET}, **{name: _record(data, modes[name]) for name, data in sources.items()}}
+
+
+def installed_release(prefix="/"):
+    """The verified file records and contents of the installed release."""
+    with _lock(prefix) as root:
+        m = _load(root, release=True)
+        if not m or not m["files"]:
+            raise InstallationError("Installed runtime required")
+        _check_library(root, m["files"])
+        _verify(root, m["files"])
+        contents = {name: _regular(root / name, owned=True) for name in m["files"] if name != LINK}
+        return m["files"], {name: data for name, (data, _) in contents.items()}
+
+
+def _replace_file(root, name, data, mode, created):
+    path = _path(root, name)
+    _parents(root, path, created)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tproxy-upgrade-")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fchmod(stream.fileno(), mode)
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def replace_release(prefix, sources, modes, adopt=None):
+    """Converge the installed runtime to the given files in place and record them in the manifest.
+
+    Each file is replaced atomically and the manifest is saved last. The operation is idempotent,
+    so it also restores a backup after an interrupted replacement: adopt lists the records of the
+    release being replaced, whose files may already be present. Any other content is refused.
+    """
+    records = release_records(sources, modes)
+    if not _release_names(records):
+        raise InstallationError("Unsupported release file set")
+    with _lock(prefix) as root:
+        _dependencies(root)
+        m = _load(root, release=True)
+        if not m or not m["files"]:
+            raise InstallationError("Installed runtime required")
+        known = {**(adopt or {}), **m["files"]}
+        _check_library(root, set(known) | set(records))
+        _verify(root, {LINK: m["files"][LINK]})
+        for name in set(known) | set(records):
+            if name == LINK:
+                continue
+            path = _path(root, name)
+            if not _present(path):
+                continue
+            if path.is_symlink():
+                raise InstallationError("Owned file was modified")
+            present = _record(*_regular(path, owned=True))
+            allowed = [r[name] for r in (m["files"], adopt or {}, records) if name in r]
+            if name not in m["files"] and name not in (adopt or {}):
+                raise InstallationError("Unmanaged destination already exists")
+            if present not in allowed:
+                raise InstallationError("Owned file was modified")
+        created = []
+        changed = sorted(name for name in records if name != LINK and
+                         (not _present(root / name) or _record(*_regular(root / name, owned=True)) != records[name]))
+        for name in changed:
+            _replace_file(root, name, sources[name], modes[name], created)
+        removed = sorted(name for name in known if name not in records and _present(root / name))
+        for name in removed:
+            (root / name).unlink()
+        allowed = _ancestors([MANIFEST, *records, *m["config"]])
+        stale = [name for name in m.get("directories", []) if name not in allowed]
+        for name in stale:
+            with contextlib.suppress(OSError):
+                (root / name).rmdir()
+        manifest = {**m, "files": records,
+                    "directories": [name for name in m.get("directories", []) if name in allowed]}
+        _record_directories(root, manifest, created)
+        if manifest != m:
+            _save(root, manifest)
+        _check_library(root, records)
+        _verify(root, records)
+        return {"changed": changed, "removed": removed}
 
 
 def _write_new_config(path, data, mode, written):

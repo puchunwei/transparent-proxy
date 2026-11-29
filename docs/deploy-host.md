@@ -71,4 +71,16 @@ Schedule a reboot with console access and your site's recovery procedure ready. 
 
 To opt into event sampling, add `"logging": {"enabled": true}` when preparing the device. `tproxy-logs.service` records sampled host firewall verdict metadata and core error categories under `/var/lib/transparent-proxy/events`. Inspect the host and proxy status timestamps and check the service is active. A sample has limited coverage. For periodic egress checks, configure your own `audit.trace_url` and `audit.expected_exit_ip` and verify this boot's `/var/lib/transparent-proxy/audit.json` contains a fresh timestamp and `ok: true`.
 
+## Upgrade in place
+
+To move an installed host to a newer release, run `upgrade.sh` as root from the new checkout. It refuses a running trial; durable capture or stopped capture can be upgraded. `--dry-run` lists the changed files.
+
+```sh
+./upgrade.sh --dry-run
+./upgrade.sh --check /root/tproxy-site/acceptance.sh
+./upgrade.sh --status
+```
+
+The upgrade runs in a transient `tproxy-upgrade-ID.service`, so a closed terminal does not interrupt it. It stops only the capture services, replaces the files, reloads systemd and starts capture through the durable startup path. The egress gate, the Docker network service and Docker stay up; the gate's rules are reapplied in one transaction when they change. Capture, the DNS lease, the configured listeners, a fresh egress audit sample and services that stay up without restarting for 15 seconds must all pass, followed by the optional `--check` command (absolute path, run as root, output discarded, `TPROXY_RELEASE` holds the new release digest). Any failure, or a stop request, restores the previous files and restarts the previous capture. During the switch the host has no transparent capture for a few seconds and the gate keeps blocking native traffic. Records are kept under `/var/lib/transparent-proxy/upgrades/`. If the host restarts during an upgrade, run `upgrade.sh --recover` from any checkout to restore the previous release. To return to an earlier release later, run `upgrade.sh --source /path/to/that/checkout`; the same checks and rollback apply.
+
 To retire capture and its durable intent, run `"$T" off`, verify original connectivity, then `"$T" uninstall --dry-run`. The normal uninstall preserves private configuration. Redistribute the public project with its [MIT license](../LICENSE) and keep your credentials, real device, renders, audit records and operational logs in your own private storage.

@@ -1,0 +1,726 @@
+"""Replace the installed release in place and roll back automatically if it does not come up healthy.
+
+Run upgrade.sh as root from the checkout of the new release. The foreground step verifies the
+installed release, stages both releases under the state directory and starts a transient
+systemd service that performs the upgrade, so a lost terminal does not interrupt it:
+
+1. With the operator lock held, check that capture is either stopped or a committed, healthy
+   authorization of the installed device (and of the pinned device when durable).
+2. Stop only the capture services, replace the files, reload systemd and start capture again
+   through the durable startup path. The egress gate, the Docker network service and Docker
+   keep running; the gate is reapplied, without restarting its unit, only if its rules changed.
+3. Check the installed files, capture, the DNS lease, listeners, a fresh egress audit, stable
+   services and an optional site command. Any failure restores the previous files and capture.
+
+Progress and the result are kept in /var/lib/transparent-proxy/upgrades/ID/status.json and the
+journal of tproxy-upgrade-ID.service; `upgrade.sh --status` prints the latest result.
+"""
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from core import installation as inst
+
+STATE = Path("/var/lib/transparent-proxy")
+KEEP = 5
+FINAL = ("upgraded", "rolled_back", "rollback_failed", "refused")
+# Reapplying the gate replaces its nft table in one transaction; its unit is never restarted.
+GATE_FILES = {f"{inst.LIB}/platforms/linux/guard/host_lock.py", f"{inst.LIB}/core/lifecycle.py"}
+NETWORK_FILES = {f"{inst.LIB}/platforms/linux/guard/docker_network.py"}
+CAPTURE_UNITS = ("tproxy-logs.service", "tproxy-audit.service", "tproxy-dns.service", "tproxy.service",
+                 "tproxy-core.service")
+PYTHON = "/usr/bin/python3"
+ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
+HEALTH_SECONDS = 120
+PRECHECK_SECONDS = 20
+SETTLE_SECONDS = 15
+START_ATTEMPTS = 3
+
+
+SERVICE = {"active": False}
+
+
+class Refused(Exception):
+    """The upgrade did not start; nothing was changed."""
+
+
+class Unhealthy(Exception):
+    def __init__(self, failures):
+        super().__init__("Health checks failed: " + ", ".join(failures))
+        self.failures = failures
+
+
+def pin(records):
+    """The release digest of a manifest's file records."""
+    return hashlib.sha256(json.dumps(records, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def release_files(source):
+    """The installed-name to checkout-path map that the checkout's own installer declares."""
+    import importlib.util
+    path = Path(source) / "core/installation.py"
+    inst._regular(path, owned=False)
+    spec = importlib.util.spec_from_file_location("tproxy_release_installation", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    if module.LIB != inst.LIB or module.LINK != inst.LINK or module.LINK_TARGET != inst.LINK_TARGET:
+        raise Refused("The checkout installs to a different layout")
+    return dict(module.FILES)
+
+
+def checkout_release(source=inst.SOURCE):
+    """Installed names, contents and modes of the release in a checkout."""
+    sources, modes = {}, {}
+    files = inst.FILES if Path(source) == inst.SOURCE else release_files(source)
+    for name, relative in files.items():
+        sources[name], _ = inst._regular(Path(source) / relative, owned=False)
+        modes[name] = 0o755 if relative == "cli.py" else 0o644
+    for name, data in sources.items():
+        if name.endswith(".py"):
+            compile(data, name, "exec", dont_inherit=True)
+    return sources, modes
+
+
+def summary(old, new):
+    return {"changed": sorted(n for n in new if n in old and old[n] != new[n]),
+            "added": sorted(n for n in new if n not in old), "removed": sorted(n for n in old if n not in new)}
+
+
+def write_tree(directory, sources, modes):
+    for name, data in sources.items():
+        path = directory / name
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            os.fchmod(stream.fileno(), modes[name])
+
+
+def read_tree(directory, records):
+    """Contents and modes of a staged release, verified against its manifest records."""
+    sources, modes = {}, {}
+    for name, record in records.items():
+        if name == inst.LINK:
+            continue
+        data, mode = inst._regular(directory / name, owned=True)
+        if inst._record(data, mode) != record:
+            raise inst.InstallationError("Staged release was modified")
+        sources[name], modes[name] = data, mode
+    return sources, modes
+
+
+def save(path, value):
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix="." + path.name + "-")
+    try:
+        with os.fdopen(fd, "w") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            json.dump(value, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+class Journal:
+    """status.json for the operator plus one journal line per step."""
+    def __init__(self, directory, plan, out=print):
+        self.path = directory / "status.json"
+        self.out = out
+        try:
+            self.value = json.loads(self.path.read_bytes())
+        except FileNotFoundError:
+            self.value = {"id": plan["id"], "steps": [], "old_release": pin(plan["old"]),
+                          "new_release": pin(plan["new"])}
+        self.value["state"] = "running"
+        save(self.path, self.value)
+
+    def step(self, name, **detail):
+        row = dict(at=round(time.time(), 3), step=name, **detail)
+        self.value["steps"].append(row)
+        save(self.path, self.value)
+        self.out(json.dumps(row, sort_keys=True), flush=True)
+
+    def finish(self, state, **detail):
+        self.value.update(state=state, finished=round(time.time(), 3), **detail)
+        save(self.path, self.value)
+        self.out(json.dumps({"result": state, **detail}, sort_keys=True), flush=True)
+        return state
+
+
+def reason(error):
+    return (type(error).__name__ + ": " + str(error))[:300]
+
+
+# Capture operations run as a child with the installed library on its path, so each step uses the
+# release that is installed at that moment: the new one is started with its own code, and a rollback
+# restarts the previous one with its known code. It uses only interfaces both releases provide and
+# never takes the operator lock, which the upgrade holds throughout.
+OPERATIONS = r"""
+import json, subprocess, sys, time
+sys.path.insert(0, sys.argv[1])
+from core import lifecycle, worker
+from core.installation import verify_install
+from core.state import Trial
+UNITS = ("tproxy-logs.service", "tproxy-audit.service", "tproxy-dns.service", "tproxy.service", "tproxy-core.service")
+
+def ledger(device=None):
+    gate = worker.context()
+    trial = Trial.live(gate.state, None, gate.identity["boot_id"])
+    if device is not None:
+        trial.ops = worker.System(worker.Capture(device))
+    return trial
+
+def installed():
+    worker.safe_file(worker.DEVICE, private=True)
+    data = worker.DEVICE.read_bytes()
+    return data, worker.supported(json.loads(data))
+
+def snapshot():
+    trial = ledger()
+    record = trial.read()
+    states = subprocess.run(["/usr/bin/systemctl", "is-active", *UNITS], capture_output=True, text=True,
+                            timeout=30).stdout.split()
+    busy = [u for u, state in zip(UNITS, states) if state not in ("inactive", "failed")]
+    if record is None or not trial.current(record):
+        return {"capture": False, "busy": busy}
+    data, device = installed()
+    return {"capture": True, "phase": record["phase"], "device_matches": device == record["device"],
+            "durable": lifecycle.enabled(), "pinned": lifecycle.pinned() == lifecycle.digest(data)}
+
+def ready():
+    # Durable startup must be possible before capture is stopped: authorize this runtime as
+    # tproxy-bootstrap does at boot (idempotent; an intent enabled after boot has no record yet).
+    data, _ = installed()
+    lifecycle.prepare()
+    if not lifecycle.startup_allowed(data):
+        raise RuntimeError("durable startup is not allowed for the installed device")
+    return {"ready": True}
+
+def stop():
+    trial = ledger()
+    record = trial.read()
+    if record is not None:
+        trial.ops = worker.System(worker.Capture(record["device"]))
+    return {"removed": trial.off()}
+
+def start():
+    # The durable startup path, as tproxy-boot runs it.
+    ready()
+    _, device = installed()
+    return {"transaction": ledger(device).startup(device)["id"]}
+
+def sample(capture, since):
+    failures = []
+    try:
+        verify_install()
+    except Exception:
+        failures.append("installed-files")
+    if not capture:
+        return {"failures": failures, "record": None, "units": []}
+    record, units = None, []
+    try:
+        record = ledger().read()
+        rt = worker.Capture(record["device"])
+        system = worker.System(rt)
+        units = list(system.units())
+        if record["phase"] != "committed" or not record["capture"] or system.capture() != record["capture"]:
+            failures.append("capture")
+        if "dns" in rt.device and not rt.status().get("dns_capture"):
+            failures.append("dns-lease")
+        failures += ["unit:" + u for u in units if system.info(u).get("ActiveState") != "active"]
+        if "socks" in rt.device.get("listeners", {}):
+            port = rt.device["listeners"]["socks"]["port"]
+            if not rt.cmd("ss", "-H", "-lnt", "sport", "=", ":" + str(port)).stdout.strip():
+                failures.append("socks-listener")
+        if "audit" in rt.device:
+            audit = json.loads((rt.state / "audit.json").read_bytes())
+            if not (audit["at"] >= (since if since is not None else time.time() - 180) and audit.get("ok") is True):
+                failures.append("egress-audit")
+    except Exception as error:
+        failures.append("status:" + type(error).__name__)
+    return {"failures": failures, "record": record and record["id"], "units": units}
+
+action = sys.argv[2]
+try:
+    if action == "sample":
+        result = sample(sys.argv[3] == "1", None if sys.argv[4] == "-" else float(sys.argv[4]))
+    else:
+        result = {"snapshot": snapshot, "ready": ready, "stop": stop, "start": start}[action]()
+except Exception as error:
+    # Worker messages do not carry configuration values.
+    print(json.dumps({"error": type(error).__name__ + ": " + str(error)[:200]}))
+    raise SystemExit(1)
+print(json.dumps(result))
+"""
+
+
+class Host:
+    """Operations on the live system; tests substitute their own."""
+    def __init__(self, library=Path("/") / inst.LIB):
+        self.library = library
+
+    @contextlib.contextmanager
+    def lock(self):
+        from core import worker
+        with worker.operator_lock(worker.context()):
+            yield
+
+    def systemctl(self, *args, check=True, timeout=30):
+        result = subprocess.run(["/usr/bin/systemctl", *args], capture_output=True, text=True, timeout=timeout,
+                                env=ENV)
+        if check and result.returncode:
+            raise RuntimeError("systemctl " + args[0] + " failed")
+        return result
+
+    def unit_in_use(self, unit):
+        return any(self.systemctl(verb, unit, check=False).stdout.strip() in ("active", "activating", "enabled")
+                   for verb in ("is-active", "is-enabled"))
+
+    def operation(self, *args, timeout=180):
+        result = subprocess.run([PYTHON, "-I", "-B", "-c", OPERATIONS, str(self.library), *args],
+                                capture_output=True, text=True, timeout=timeout, env=ENV, cwd="/")
+        try:
+            value = json.loads(result.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            value = {"error": "no result (exit " + str(result.returncode) + ")"}
+        if result.returncode or "error" in value:
+            raise RuntimeError(args[0] + ": " + value.get("error", "failed"))
+        return value
+
+    def snapshot(self):
+        """Whether capture runs, refusing states an upgrade cannot restore exactly."""
+        value = self.operation("snapshot")
+        if not value["capture"]:
+            if value["busy"]:
+                raise Refused("Capture services run without a current authorization")
+            return {"capture": False}
+        if value["phase"] != "committed":
+            raise Refused("A trial is running; commit it or run tproxy off before upgrading")
+        if not value["device_matches"]:
+            raise Refused("The device file differs from the running capture")
+        if not value["durable"]:
+            # Capture held by a committed trial alone could not be started again after the replacement.
+            raise Refused("Capture runs without durable startup; run tproxy enable or tproxy off first")
+        if not value["pinned"]:
+            raise Refused("The installed device differs from the one durable startup pins")
+        self.operation("ready")
+        return {"capture": True}
+
+    def stop(self):
+        self.operation("stop", timeout=120)
+
+    def start(self):
+        self.operation("start", timeout=180)
+
+    def reload(self):
+        self.systemctl("daemon-reload", timeout=60)
+
+    def shield(self):
+        # A stop request during a rollback must not interrupt it.
+        if SERVICE["active"]:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+
+    def run_installed(self, action):
+        # The installed worker, as the gate and network units run it, without restarting those units.
+        result = subprocess.run([PYTHON, "-B", str(self.library / "core/worker.py"), action], capture_output=True,
+                                timeout=120, env=ENV, cwd="/")
+        if result.returncode:
+            raise RuntimeError("Installed " + action + " worker failed")
+
+    def sample(self, capture, since):
+        return self.operation("sample", "1" if capture else "0", "-" if since is None else repr(since), timeout=90)
+
+    def restarts(self, unit):
+        result = self.systemctl("show", unit, "--property=ActiveState,NRestarts", check=False)
+        values = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+        return values.get("ActiveState"), values.get("NRestarts")
+
+    def check(self, argv, timeout, release, directory):
+        # Output is discarded: a site check may print private values. It receives the new release digest
+        # and this upgrade's private directory for its own evidence.
+        try:
+            result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, cwd="/",
+                                    env=dict(ENV, HOME="/root", TPROXY_RELEASE=release,
+                                             TPROXY_UPGRADE_DIR=str(directory)))
+        except subprocess.TimeoutExpired:
+            return "timeout"
+        return result.returncode
+
+
+def health(host, capture, since=None, timeout=None, settle=None, sleep=time.sleep, clock=time.monotonic):
+    """Names of failed checks; empty when healthy. since: require an audit sample taken after this time."""
+    timeout = HEALTH_SECONDS if timeout is None else timeout
+    settle = SETTLE_SECONDS if settle is None else settle
+    deadline = clock() + timeout
+    while True:
+        try:
+            value = host.sample(capture, since)
+        except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+            value = {"failures": ["sample:" + type(error).__name__], "record": None, "units": []}
+        if not value["failures"] or clock() >= deadline:
+            break
+        sleep(2)
+    failures = list(value["failures"])
+    if failures or not capture or not settle:
+        return failures
+    # Services must stay up without restarting, under the same authorization, for a while.
+    before = {unit: host.restarts(unit) for unit in value["units"]}
+    sleep(settle)
+    again = host.sample(capture, None)
+    failures = list(again["failures"])
+    if again["record"] != value["record"]:
+        failures.append("authorization-changed")
+    return failures + ["restarted:" + unit for unit in value["units"] if host.restarts(unit) != before[unit]]
+
+
+def helpers(plan):
+    """Early-boot workers whose code changed and must run again after a replacement."""
+    names = {name for name in set(plan["old"]) | set(plan["new"]) if plan["old"].get(name) != plan["new"].get(name)}
+    return [action for action, files in (("gate", GATE_FILES), ("network", NETWORK_FILES)) if names & files]
+
+
+class Stopped(Exception):
+    """The upgrade service was asked to stop; the previous release is restored."""
+
+
+def execute(directory, host, prefix="/", out=print, sleep=time.sleep):
+    """Perform a staged upgrade; returns its final state."""
+    plan = json.loads((directory / "plan.json").read_bytes())
+    journal = Journal(directory, plan, out)
+    try:
+        new = read_tree(directory / "release", plan["new"])
+        old = read_tree(directory / "backup", plan["old"])
+    except (ValueError, OSError) as error:
+        return journal.finish("refused", error=reason(error))
+    workers = helpers(plan)
+    try:
+        with host.lock():
+            try:
+                before = host.snapshot()
+                journal.step("checked", capture=before["capture"])
+                failures = health(host, before["capture"], timeout=PRECHECK_SECONDS, settle=0, sleep=sleep)
+                if failures:
+                    raise Refused("The installed release is not healthy: " + ", ".join(failures))
+            except (Refused, ValueError, OSError, RuntimeError, KeyError, subprocess.SubprocessError) as error:
+                return journal.finish("refused", error=reason(error))
+            started = time.time()
+            try:
+                if before["capture"]:
+                    journal.step("stopping")
+                    host.stop()
+                journal.step("replacing")
+                inst.replace_release(prefix, *new, adopt=plan["old"])
+                host.reload()
+                for action in workers:
+                    journal.step("reapplying", worker=action)
+                    host.run_installed(action)
+                if before["capture"]:
+                    journal.step("starting")
+                    host.start()
+                journal.step("verifying")
+                failures = health(host, before["capture"], since=started, sleep=sleep)
+                if not failures and plan.get("check"):
+                    journal.step("site-check")
+                    code = host.check(plan["check"], plan.get("check_timeout", 600), pin(plan["new"]), directory)
+                    if code:
+                        failures = ["site-check:exit-" + str(code)]
+                if failures:
+                    raise Unhealthy(failures)
+                host.shield()
+            except BaseException as error:
+                return rollback(journal, host, prefix, plan, old, before["capture"], started, error, sleep)
+            return journal.finish("upgraded")
+    except (Refused, Stopped, ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
+        # Raised before any change: the lock, the snapshot or a stop request.
+        return journal.finish("refused", error=reason(error))
+
+
+def recover(directory, host, prefix="/", out=print, sleep=time.sleep):
+    """Restore the previous release after an upgrade service was interrupted (for example by a reboot)."""
+    plan = json.loads((directory / "plan.json").read_bytes())
+    journal = Journal(directory, plan, out)
+    steps = journal.value.get("steps", [])
+    checked = [row for row in steps if row["step"] == "checked"]
+    if not checked or not any(row["step"] in ("stopping", "replacing") for row in steps):
+        # Nothing was changed before the interruption.
+        return journal.finish("refused", error="Interrupted before any change")
+    old = read_tree(directory / "backup", plan["old"])
+    with host.lock():
+        return rollback(journal, host, prefix, plan, old, checked[0]["capture"], time.time(),
+                        RuntimeError("Upgrade service interrupted"), sleep)
+
+
+def rollback(journal, host, prefix, plan, old, capture, started, error, sleep):
+    host.shield()
+    journal.step("rolling-back", error=reason(error), failures=getattr(error, "failures", []))
+    problems = []
+    stopped = False
+    try:
+        host.stop()
+        stopped = True
+    except Exception as stop_error:
+        problems.append("stop: " + reason(stop_error))
+    try:
+        inst.replace_release(prefix, *old, adopt=plan["new"])
+        host.reload()
+    except Exception as restore_error:
+        return journal.finish("rollback_failed", error=reason(error), rollback=problems + ["restore: " + reason(restore_error)])
+    if not stopped:
+        # Unit definitions now match the loaded ones again, so the previous release can clean up.
+        try:
+            host.stop()
+        except Exception as stop_error:
+            problems.append("stop: " + reason(stop_error))
+    for action in helpers(plan):
+        try:
+            host.run_installed(action)
+        except Exception as helper_error:
+            problems.append(action + ": " + reason(helper_error))
+    if capture:
+        for attempt in range(1, START_ATTEMPTS + 1):
+            try:
+                journal.step("restarting-previous", attempt=attempt)
+                host.start()
+                break
+            except Exception as start_error:
+                problems.append("start: " + reason(start_error))
+                with contextlib.suppress(Exception):
+                    host.stop()
+                if attempt < START_ATTEMPTS:
+                    sleep(5)
+    failures = health(host, capture, since=started, sleep=sleep)
+    state = "rolled_back" if not failures else "rollback_failed"
+    return journal.finish(state, error=reason(error), rollback=problems, failures=failures)
+
+
+@contextlib.contextmanager
+def upgrade_lock(state, blocking):
+    fd = os.open(state / "upgrade.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        except BlockingIOError as error:
+            raise Refused("Another upgrade is running") from error
+        yield
+    finally:
+        os.close(fd)
+
+
+def latest(state=STATE):
+    root = state / "upgrades"
+    entries = sorted(path for path in root.iterdir() if path.is_dir()) if root.is_dir() else []
+    return entries[-1] if entries else None
+
+
+def status(directory):
+    try:
+        return json.loads((directory / "status.json").read_bytes())
+    except FileNotFoundError:
+        return {"id": directory.name, "state": "staged"}
+
+
+def prune(root, keep=KEEP):
+    entries = sorted(path for path in root.iterdir() if path.is_dir())
+    for path in entries[:-keep]:
+        if status(path)["state"] in FINAL:
+            shutil.rmtree(path)
+
+
+def prepare(host, prefix="/", source=inst.SOURCE, state=STATE, check=None, check_timeout=600, dry_run=False,
+            smoke=None):
+    """Stage an upgrade from a checkout; returns (plan, directory or None)."""
+    old_records, old_contents = inst.installed_release(prefix)
+    sources, modes = checkout_release(source)
+    new_records = inst.release_records(sources, modes)
+    changes = summary(old_records, new_records)
+    plan = {"old": old_records, "new": new_records, "changes": changes,
+            "old_release": pin(old_records), "new_release": pin(new_records)}
+    if old_records == new_records:
+        return dict(plan, unchanged=True), None
+    for name in changes["removed"]:
+        unit = name.rsplit("/", 1)[-1]
+        if name.startswith("etc/systemd/system/") and unit.endswith((".service", ".timer")) and host.unit_in_use(unit):
+            raise Refused("A unit removed by the new release is active or enabled: " + unit)
+    if dry_run:
+        return plan, None
+    root = state / "upgrades"
+    root.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(root, 0o700)
+    with upgrade_lock(state, blocking=False):
+        if any(status(path)["state"] not in FINAL for path in root.iterdir() if path.is_dir()):
+            raise Refused("An earlier upgrade has not finished; see upgrade.sh --status")
+        prune(root)
+        plan["id"] = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + uuid.uuid4().hex[:6]
+        plan.update(check=check, check_timeout=check_timeout, created=round(time.time(), 3))
+        directory = root / plan["id"]
+        directory.mkdir(mode=0o700)
+        old_modes = {name: record["mode"] for name, record in old_records.items() if name != inst.LINK}
+        write_tree(directory / "release", sources, modes)
+        write_tree(directory / "backup", old_contents, old_modes)
+        (smoke or smoke_test)(directory / "release" / inst.LIB)
+        save(directory / "plan.json", plan)
+        return plan, directory
+
+
+def smoke_test(library, device=Path("/etc/transparent-proxy/device.json")):
+    """The staged release must pass its dependency check and render the installed device offline."""
+    commands = [["doctor", "--dependencies-only"]]
+    if device.exists():
+        # The output can contain upstream credentials; it is discarded.
+        commands.append(["render", "--config", str(device), "--format", "nft"])
+    for command in commands:
+        result = subprocess.run([PYTHON, "-B", str(library / "cli.py"), *command], capture_output=True,
+                                timeout=60, env=ENV, cwd="/")
+        if result.returncode:
+            raise Refused("The new release failed: tproxy " + command[0])
+
+
+def launch(directory):
+    unit = "tproxy-upgrade-" + directory.name
+    script = directory / "release" / inst.LIB / "core/upgrade.py"
+    subprocess.run(["/usr/bin/systemd-run", "--quiet", "--collect", "--unit=" + unit,
+                    "--property=TimeoutStopSec=600", "--description=Transparent proxy in-place upgrade",
+                    PYTHON, "-I", "-B", str(script), "run", directory.name],
+                   check=True, capture_output=True, timeout=30, env=ENV)
+    return unit
+
+
+def running(unit):
+    result = subprocess.run(["/usr/bin/systemctl", "is-active", unit], capture_output=True, text=True, timeout=10,
+                            env=ENV)
+    return result.stdout.strip() in ("active", "activating", "deactivating", "reloading")
+
+
+def follow(directory, unit, timeout, out=print, alive=running, sleep=time.sleep):
+    shown, deadline, gone = 0, time.monotonic() + timeout, 0
+    while time.monotonic() < deadline:
+        value = status(directory)
+        for row in value.get("steps", [])[shown:]:
+            out(json.dumps(row, sort_keys=True), flush=True)
+        shown = len(value.get("steps", []))
+        if value["state"] in FINAL:
+            return value
+        gone = 0 if alive(unit) else gone + 1
+        if gone >= 3:
+            return dict(value, state="interrupted")
+        sleep(1)
+    return status(directory)
+
+
+def pending(state=STATE):
+    """The latest upgrade that has not reached a final state, or None."""
+    directory = latest(state)
+    if directory is None or status(directory)["state"] in FINAL:
+        return None
+    return directory
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["run"] and len(argv) == 2:
+        return run(argv[1])
+    parser = argparse.ArgumentParser(prog="upgrade.sh", description=__doc__.split("\n\n")[0])
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--dry-run", action="store_true", help="show what would change")
+    group.add_argument("--status", action="store_true", help="print the latest upgrade result")
+    group.add_argument("--recover", action="store_true",
+                       help="restore the previous release after an interrupted upgrade")
+    parser.add_argument("--check", metavar="COMMAND",
+                        help="site acceptance command run as root after the built-in checks; non-zero rolls back")
+    parser.add_argument("--check-timeout", type=int, default=600, metavar="SECONDS")
+    parser.add_argument("--no-follow", action="store_true", help="return after starting the upgrade service")
+    parser.add_argument("--source", type=Path, default=inst.SOURCE, metavar="CHECKOUT",
+                        help="install the release in this checkout instead of this one (for example to go back)")
+    args = parser.parse_args(argv)
+    if os.geteuid() != 0:
+        parser.exit(1, "upgrade.sh: run as root\n")
+    if args.status:
+        directory = latest()
+        print(json.dumps(status(directory) if directory else {"state": "none"}, indent=2, sort_keys=True))
+        return 0
+    if args.recover:
+        return recover_command()
+    try:
+        check = shlex.split(args.check) if args.check else None
+        if check and not Path(check[0]).is_absolute():
+            raise Refused("The site check needs an absolute command path")
+        if pending():
+            raise Refused("An earlier upgrade has not finished; see upgrade.sh --status or --recover")
+        if not args.source.is_absolute() or not args.source.is_dir():
+            raise Refused("The source needs an absolute checkout directory")
+        plan, directory = prepare(Host(), source=args.source, check=check, check_timeout=args.check_timeout,
+                                  dry_run=args.dry_run)
+    except (Refused, ValueError, OSError, subprocess.SubprocessError) as error:
+        parser.exit(1, "upgrade.sh: refused: " + reason(error) + "\n")
+    view = {key: plan[key] for key in ("changes", "old_release", "new_release")}
+    if directory is None:
+        print(json.dumps(dict(view, unchanged=bool(plan.get("unchanged")), dry_run=args.dry_run), indent=2,
+                         sort_keys=True))
+        return 0
+    try:
+        unit = launch(directory)
+    except (OSError, subprocess.SubprocessError) as error:
+        Journal(directory, plan).finish("refused", error="Upgrade service did not start: " + reason(error))
+        return 1
+    print(json.dumps(dict(view, id=plan["id"], unit=unit), indent=2, sort_keys=True), flush=True)
+    if args.no_follow:
+        return 0
+    try:
+        value = follow(directory, unit, 3600)
+    except KeyboardInterrupt:
+        print("The upgrade continues in " + unit + "; check it with upgrade.sh --status", file=sys.stderr)
+        return 130
+    release = value.get("new_release") if value["state"] == "upgraded" else value.get("old_release")
+    print(json.dumps({"result": value["state"], "installed_release": release}, sort_keys=True))
+    return 0 if value["state"] == "upgraded" else 1
+
+
+def recover_command():
+    directory = pending()
+    if directory is None:
+        print(json.dumps({"recovered": False, "reason": "no unfinished upgrade"}))
+        return 0
+    if running("tproxy-upgrade-" + directory.name):
+        print("upgrade.sh: the upgrade service is still running", file=sys.stderr)
+        return 1
+    with upgrade_lock(STATE, blocking=False):
+        state = recover(directory, Host())
+    return 0 if state == "rolled_back" else 1
+
+
+def run(identifier):
+    """The transient service body."""
+    if os.geteuid() != 0 or not identifier.replace("-", "").isalnum():
+        return 2
+    directory = STATE / "upgrades" / identifier
+
+    def stop(*_):
+        # Raised once; the rollback that follows ignores further requests.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        raise Stopped("Stop requested")
+    SERVICE["active"] = True
+    signal.signal(signal.SIGTERM, stop)
+    with upgrade_lock(STATE, blocking=True):
+        state = execute(directory, Host())
+    return 0 if state == "upgraded" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
