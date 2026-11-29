@@ -1,0 +1,12 @@
+[Unit]
+Description=Transparent proxy host DNS lease
+After=tproxy.service tproxy-core.service
+BindsTo=tproxy.service
+Wants=tproxy-dns-health.timer
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 -B /usr/local/lib/transparent-proxy/core/worker.py dns
+Restart=on-failure
+RestartSec=2s
+UMask=0077

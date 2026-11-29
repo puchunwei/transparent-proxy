@@ -186,10 +186,16 @@ class WorkerContract(unittest.TestCase):
                 self.assertEqual(json.loads((base / "runtime.json").read_text()), offline["backend"])
                 self.assertIn(rt.render(token="preview"), offline["nft"])
                 self.assertIn("chain owner_fixture", rt.render(token="fixture"))
-                for extra in ({"dns": {"internal_resolvers": ["10.44.0.2"], "lease_resolvers": ["10.44.0.2"]}},
-                              {"gateway": {"destinations": [{"address": "10.44.0.1", "port": 443}]}}):
-                    with self.assertRaises(state.Error):
-                        worker.supported({**device, **extra})
+                gateway = {"gateway": {"destinations": [{"address": "10.44.0.1", "port": 443}]}}
+                with self.assertRaises(state.Error):
+                    worker.supported({**device, **gateway})
+                with self.assertRaises(state.Error):
+                    worker.supported({**device, "backend": "xray", "source_config": "/etc/xray/config.json"})
+                dns = {**device, "dns": {"internal_resolvers": ["10.44.0.2"], "lease_resolvers": ["10.44.0.2"]}}
+                self.assertEqual(worker.supported(dns)["dns"]["mode"], "relay")
+                text = worker.Capture(dns).render(token="fixture")
+                self.assertEqual(text.count('comment "transparent-proxy-owner:fixture"'), 2)
+                self.assertIn("table ip tproxy_divert", text)
 
     def test_systemd_timer_and_unit_ownership_are_checked_with_fake_runner(self):
         rt = Mock()

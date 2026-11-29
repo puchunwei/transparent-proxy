@@ -18,7 +18,10 @@ tests cover that check. Systemd binaries are pointed at /bin/false.
 
 Checks for the default identifiers and for a custom set: TCP and UDP capture, UDP
 replies from the original destination, private destinations left alone, lease expiry,
-renewal and exact cleanup.
+renewal and exact cleanup. With --assets it also checks split host DNS with both
+fallbacks: the real lease checks, diversion of system DNS to the core (proved because a
+non-local name no longer gets the internal resolver's fixed answer), local names still
+answered, behavior while the lease is absent and cleanup of the DNS table.
 
 The captured service uses 11.0.0.0/24 because it lies outside the capture's exclusion
 list. Some container hosts redirect traffic for other public ranges, including the
@@ -31,6 +34,7 @@ import os
 import signal
 import socket
 import socketserver
+import struct
 import subprocess
 import sys
 import threading
@@ -42,6 +46,9 @@ IP, NFT, SS = "/usr/sbin/ip", "/usr/sbin/nft", "/usr/sbin/ss"
 SERVICE, PRIVATE = "11.0.0.2", "10.99.0.2"
 CLIENT, CLIENT_PRIVATE = "11.0.0.1/24", "10.99.0.1/24"
 TCP_PORT, UDP_PORT = 18080, 18081
+# The synthetic internal resolver answers every A query with this address.
+RESOLVER_ANSWER = "10.99.0.77"
+LOCAL_NAME, OTHER_NAME = "host.svc.example.test", "other.example.com"
 PROFILES = {
     "default": {},
     "custom": {"mark": "0x7201", "bypass_mark": "0x7202", "tproxy_mark": "0x7203", "dns_ct_mark": "0x729d",
@@ -105,9 +112,33 @@ def serve(parent_netns):
         def handle(self):
             self.request[1].sendto(f"{self.client_address[0]}:{self.client_address[1]}".encode(), self.client_address)
 
+    def answer(query):
+        # Echo the question and return one A record with RESOLVER_ANSWER.
+        end = 12
+        while query[end]:
+            end += query[end] + 1
+        question = query[12:end + 5]
+        record = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 30, 4) + socket.inet_aton(RESOLVER_ANSWER)
+        return query[:2] + b"\x81\x80" + struct.pack("!HHHH", 1, 1, 0, 0) + question + record
+
+    class DNSUDP(socketserver.BaseRequestHandler):
+        def handle(self):
+            self.request[1].sendto(answer(self.request[0]), self.client_address)
+
+    class DNSTCP(socketserver.BaseRequestHandler):
+        def handle(self):
+            length, = struct.unpack("!H", self.request.recv(2))
+            data = b""
+            while len(data) < length:
+                data += self.request.recv(length - len(data))
+            reply = answer(data)
+            self.request.sendall(struct.pack("!H", len(reply)) + reply)
+
     socketserver.ThreadingTCPServer.allow_reuse_address = True
     servers = [socketserver.ThreadingTCPServer(("0.0.0.0", TCP_PORT), TCP),
-               socketserver.ThreadingUDPServer(("0.0.0.0", UDP_PORT), UDP)]
+               socketserver.ThreadingUDPServer(("0.0.0.0", UDP_PORT), UDP),
+               socketserver.ThreadingTCPServer((PRIVATE, 53), DNSTCP),
+               socketserver.ThreadingUDPServer((PRIVATE, 53), DNSUDP)]
     for server in servers:
         threading.Thread(target=server.serve_forever, daemon=True).start()
     print("ready", flush=True)
@@ -228,11 +259,104 @@ def profile(name, overrides, xray_binary):
         log.close()
 
 
+def resolve(name, timeout=2.0):
+    from core.dns import dns_query
+    try:
+        return dns_query(PRIVATE, 53, name, "udp", timeout)
+    except OSError:
+        return None
+
+
+def dns_profile(fallback, xray_binary, assets):
+    from core import dns, worker
+    label = "dns " + fallback
+    work = Path("/tmp") / ("run-dns-" + fallback)
+    work.mkdir(mode=0o700)
+    device = {"schema_version": 2, "backend": "direct", "capture": {"lease_seconds": 15},
+              "dns": {"internal_resolvers": [PRIVATE], "lease_resolvers": [PRIVATE], "mode": "split",
+                      "fallback": fallback, "public_resolver": "1.1.1.1",
+                      "local_domains": ["domain:svc.example.test"], "sources": [CLIENT_PRIVATE.split("/")[0]]}}
+    descriptor = os.open(work / "device.json", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    with os.fdopen(descriptor, "w") as stream:
+        json.dump(device, stream)
+    worker.DEVICE, worker.STATE = work / "device.json", work / "state"
+    worker.safe_file = lambda path, private=False: None
+    rt = worker.Capture(device)
+    rt.secure = False
+    rt.bin.update({"systemctl": "/bin/false", "systemd-run": "/bin/false"})
+    rt.directory()
+    rt.prepare_direct()
+    port = rt.device["dns"]["port"]
+    log = open(work / "xray.log", "w")
+    xray = subprocess.Popen([xray_binary, "run", "-config", str(rt.state / "runtime.json")], stdout=log,
+                            stderr=subprocess.STDOUT, env={"PATH": "/usr/bin:/bin", "XRAY_LOCATION_ASSET": assets},
+                            preexec_fn=die_with_parent)
+
+    def check(name, ok, detail):
+        print(json.dumps({"check": label + ": " + name, "observed": detail, "ok": bool(ok)}), flush=True)
+        if not ok:
+            raise AssertionError(label + ": " + name)
+
+    def answers(result):
+        return None if result is None else (result["rcode"], result["addresses"])
+
+    try:
+        wait_listening(rt.c["listen_port"], xray)
+        wait_listening(port, xray)
+        before = resolve(OTHER_NAME)
+        check("resolver reachable before capture", answers(before) == (0, [RESOLVER_ANSWER]), answers(before))
+        rt.apply("all")
+        status = rt.status()
+        check("tables applied without lease", status["capture_active"] and not status["dns_capture"],
+              {"capture": status["capture_active"], "dns": status["dns_capture"]})
+        unleased = resolve(OTHER_NAME)
+        if fallback == "drop":
+            check("no lease: system DNS dropped", unleased is None, answers(unleased))
+        else:
+            check("no lease: system DNS direct", answers(unleased) == (0, [RESOLVER_ANSWER]), answers(unleased))
+        failures = dns.lease_failures(rt.device["dns"], rt.listening)
+        check("lease checks", failures == [], failures)
+        rt.cmd("nft", "-f", "-", data=dns.lease_commands(worker.DIVERT, rt.device["dns"]["lease_resolvers"]))
+        check("lease active", rt.status()["dns_capture"], rt.status()["dns_capture"])
+        local = resolve(LOCAL_NAME, 5)
+        check("local name answered through the core", answers(local) == (0, [RESOLVER_ANSWER]), answers(local))
+        other = resolve(OTHER_NAME, 5)
+        # The core sends non-local names to its unreachable DoH resolver, so the fixed answer disappears.
+        check("other name diverted to the core", answers(other) != (0, [RESOLVER_ANSWER]), answers(other))
+        time.sleep(dns.LEASE_ELEMENT_SECONDS + 2)
+        expired = resolve(OTHER_NAME)
+        wanted = None if fallback == "drop" else (0, [RESOLVER_ANSWER])
+        check("lease expired", answers(expired) == wanted, answers(expired))
+        rt.cleanup()
+        check("dns table removed", rt.divert() is None, rt.divert() is None)
+        after = resolve(OTHER_NAME)
+        check("after cleanup", answers(after) == (0, [RESOLVER_ANSWER]), answers(after))
+        clean_namespace(label + ": namespace clean")
+    except BaseException:
+        log.flush()
+        print(json.dumps({"xray_log_tail": (work / "xray.log").read_text(errors="replace").splitlines()[-5:]}),
+              flush=True)
+        if (work / "state" / "ownership.json").exists():
+            try:
+                rt.cleanup()
+            except Exception:
+                pass
+        raise
+    finally:
+        xray.terminate()
+        try:
+            xray.wait(5)
+        except subprocess.TimeoutExpired:
+            xray.kill()
+        log.close()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--host-netns")
     parser.add_argument("--host-mntns")
     parser.add_argument("--xray")
+    parser.add_argument("--assets", help="Xray geo asset directory; enables the host DNS checks")
     parser.add_argument("--serve-for")
     args = parser.parse_args()
     if args.serve_for:
@@ -263,6 +387,11 @@ def main():
         expect("baseline", SERVICE, "direct")
         for name, overrides in PROFILES.items():
             profile(name, overrides, args.xray)
+        if args.assets:
+            if not os.path.isfile(os.path.join(args.assets, "geoip.dat")):
+                fail("the asset directory has no geoip.dat")
+            for fallback in ("drop", "direct"):
+                dns_profile(fallback, args.xray, args.assets)
         print(json.dumps({"result": "pass"}), flush=True)
     finally:
         service.terminate()

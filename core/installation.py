@@ -24,7 +24,7 @@ GATE_SETTINGS = "etc/transparent-proxy/settings.json"
 GATE_DEFAULT = {"host_lock": {"proxy_ips": [], "proxy_port": 0}}
 PRODUCT = "transparent-proxy"
 MODULES = (
-    "cli.py", "core/__init__.py", "core/config.py", "core/migrate.py", "core/state.py",
+    "cli.py", "core/__init__.py", "core/config.py", "core/dns.py", "core/migrate.py", "core/state.py",
     "core/worker.py", "core/installation.py", "platforms/__init__.py",
     "platforms/linux/__init__.py", "platforms/linux/controller.py",
     "platforms/linux/render_nft.py", "platforms/linux/policy_dns.py",
@@ -37,7 +37,8 @@ MODULES = (
     "tproxy/namespace_guard.py", "tproxy/service.py",
 )
 UNITS = ("tproxy.service", "tproxy-core.service", "tproxy-observe.service",
-         "tproxy-gate.service", "tproxy-bootstrap.service")
+         "tproxy-gate.service", "tproxy-bootstrap.service", "tproxy-dns.service",
+         "tproxy-dns-health.service", "tproxy-dns-health.timer")
 LEGACY_UNITS = (
     "transparent-proxy.service", "transparent-proxy-xray.service", "transparent-proxy-dns.service",
     "transparent-proxy-dns-health.service", "transparent-proxy-dns-health.timer",

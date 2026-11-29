@@ -34,6 +34,7 @@ def dns_view(runtime, source_rules):
     outbounds = [row for row in runtime["outbounds"] if row.get("tag") in V2_TAGS]
     return {
         "dns": runtime.get("dns"), "fakedns": runtime.get("fakedns"),
+        "sniffing": [row.get("sniffing") for row in runtime["inbounds"] if row.get("tag") == "transparent"],
         "inbounds": [row for row in runtime["inbounds"] if row.get("tag") in V2_TAGS],
         "dns_outbound": [row for row in outbounds if row["protocol"] == "dns"],
         "blackholes": sorted({row["tag"] for row in outbounds if row["protocol"] == "blackhole"}),

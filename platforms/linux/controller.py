@@ -122,7 +122,12 @@ def render_inbounds(source, settings):
  if settings.get('policy_dns') is not None:policy_dns.reject_reserved(source)
  # Sniffing entries recover the domain from the FakeDNS pool first; fakedns
  # resolution then wins over a sniffed SNI/Host (core priority), not the order.
- if (settings.get('managed_dns') or {}).get('fake_pool'):
+ fake_pool=(settings.get('managed_dns') or {}).get('fake_pool')
+ if 'schema_version' in settings:
+  from core.config import legacy_device, validate_v2
+  if not legacy_device(settings):
+   fake_pool=(validate_v2(settings).get('dns') or {}).get('fake_pool')
+ if fake_pool:
   for entry in inbounds:
    sniff=entry.get('sniffing')
    if isinstance(sniff,dict) and sniff.get('enabled') is True and 'fakedns' not in sniff.get('destOverride',[]):

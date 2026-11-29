@@ -12,6 +12,7 @@ compat_tests/test_host_boundaries.py
 compat_tests/test_startup.py
 core/__init__.py
 core/config.py
+core/dns.py
 core/installation.py
 core/migrate.py
 core/observe/events.py
@@ -72,6 +73,7 @@ platforms/linux/test_watchdog.py
 policies/policy.example.json
 pyproject.toml
 review_tests/test_cli.py
+review_tests/test_dns_runtime.py
 review_tests/test_dns_v2.py
 review_tests/test_install_manifest.py
 review_tests/test_migrate.py
@@ -80,6 +82,9 @@ review_tests/test_v2.py
 run-tests.sh
 systemd/tproxy-bootstrap.service
 systemd/tproxy-core.service
+systemd/tproxy-dns-health.service
+systemd/tproxy-dns-health.timer
+systemd/tproxy-dns.service
 systemd/tproxy-gate.service
 systemd/tproxy-observe.service
 systemd/tproxy.service

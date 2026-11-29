@@ -17,19 +17,24 @@ from core.config import GATE_MARKS, direct_source, validate_v2
 from core.state import Trial
 from tproxy import health
 from tproxy.config import DEFAULTS, Error, safe_executable, safe_file
-from tproxy.runtime import Runtime, atomic, number
+from tproxy.runtime import Runtime, atomic, number, owns
 
 DEVICE = Path("/etc/transparent-proxy/device.json")
 GATE_SETTINGS = Path("/etc/transparent-proxy/settings.json")
 STATE = Path("/var/lib/transparent-proxy")
 WORKER = "/usr/local/lib/transparent-proxy/core/worker.py"
-SERVICE, BACKEND = "tproxy.service", "tproxy-core.service"
+SERVICE, BACKEND, DNS_SERVICE = "tproxy.service", "tproxy-core.service", "tproxy-dns.service"
+DIVERT = "tproxy_divert"
 
 
 def supported(device):
     device = validate_v2(device)
-    if device["backend"] != "direct" or "dns" in device or "gateway" in device:
-        raise Error("Live activation requires the local direct IPv4 profile")
+    if device["backend"] != "direct" or "gateway" in device:
+        raise Error("Live activation requires the local direct IPv4 profile, optionally with host DNS")
+    # The core runs as root, so its own lookups for a recovered FakeDNS name would be
+    # diverted back to itself. FakeDNS goes live once the core runs as capture.exclude_uid.
+    if device.get("dns", {}).get("mode") == "fake":
+        raise Error("FakeDNS is available for offline rendering only")
     return device
 
 
@@ -51,8 +56,55 @@ class Capture(Runtime):
         return {"device": hashlib.sha256(self.path.read_bytes()).hexdigest()}
 
     def render(self, scope="all", uid=None, token="validation"):
-        from platforms.linux.render_nft import render_capture
-        return render_capture(self.device, owner=token)
+        from platforms.linux.render_nft import render_capture, render_v2
+        text = render_capture(self.device, owner=token)
+        if "dns" in self.device:
+            text += render_v2(self.device, owner=token)
+        return text
+
+    def divert(self):
+        r = self.cmd("nft", "-j", "list", "table", "ip", DIVERT, check=False)
+        if r.returncode == 0:
+            return json.loads(r.stdout)["nftables"]
+        if r.returncode == 1 and "No such file or directory" in r.stderr:
+            return None
+        raise Error("Cannot inspect nft table; absence not established")
+
+    def apply(self, scope="all", uid=None):
+        if self.divert():
+            raise Error("Capture resources already occupied; refusing overwrite")
+        super().apply(scope, uid)
+
+    def cleanup(self):
+        # The DNS table shares the capture transaction's owner token and is removed first.
+        divert = self.divert()
+        if divert:
+            if not self.owner.exists():
+                if "dns" in self.device:
+                    raise Error("Resources present without ownership; manual audit required")
+            else:
+                owner = json.loads(self.owner.read_text())
+                if owns(divert, owner.get("token", "")) and all(owner.get(k) == v for k, v in self.identity.items()):
+                    self.cmd("nft", "delete", "table", "ip", DIVERT)
+                    if self.divert():
+                        raise Error("Cleanup incomplete; ownership retained")
+                elif "dns" in self.device:
+                    raise Error("nft table owner mismatch; refusing deletion")
+        super().cleanup()
+
+    def status(self):
+        result = super().status()
+        if "dns" in self.device:
+            divert = self.divert()
+            owner = json.loads(self.owner.read_text()) if self.owner.exists() else {}
+            leased = any(row.get("set", {}).get("name") == "healthy_resolver" and row["set"].get("elem")
+                         for row in divert or [])
+            result["dns_capture"] = bool(divert and owns(divert, owner.get("token", "")) and leased)
+        return result
+
+    def listening(self, port):
+        output = {flag: self.cmd("ss", "-H", flag, "sport", "=", ":" + str(port)).stdout for flag in ("-lnt", "-lnu")}
+        return all(f"127.0.0.1:{port} " in text for text in output.values())
 
     def prepare_direct(self):
         from platforms.linux.controller import render_config
@@ -85,14 +137,14 @@ class System:
             raise Error("Capture marks differ from the egress gate")
         from core.installation import verify_install
         verify_install()
-        for unit in (SERVICE, BACKEND):
+        for unit in (SERVICE, BACKEND, DNS_SERVICE):
             if self.info(unit).get("ActiveState") != "inactive":
                 raise Error("An existing service occupies the trial scope")
         backend_binary()
         if not Path("/run/systemd/system").is_dir() or os.readlink("/proc/self/ns/net") != os.readlink("/proc/1/ns/net"):
             raise Error("System manager and host network namespace required")
         rt = self.rt
-        if rt.nft() or rt.owned_rules() or rt.table_routes() or rt.owner.exists():
+        if rt.nft() or rt.divert() or rt.owned_rules() or rt.table_routes() or rt.owner.exists():
             raise Error("Capture resources occupied")
         if json.loads(rt.cmd("ip", "-j", "-6", "route", "show", "default").stdout):
             raise Error("IPv6 default route outside capture scope")
@@ -102,9 +154,10 @@ class System:
                 mask = number(rule.get("fwmask", "0xffffffff"))
                 if any(mark & mask == number(rule["fwmark"]) & mask for mark in marks):
                     raise Error("An existing policy rule uses an overlapping mark")
-        port = str(rt.c["listen_port"])
-        if rt.cmd("ss", "-H", "-lntu", "sport", "=", ":" + port).stdout.strip():
-            raise Error("Capture port occupied")
+        ports = [rt.c["listen_port"]] + ([device["dns"]["port"]] if "dns" in device else [])
+        for port in ports:
+            if rt.cmd("ss", "-H", "-lntu", "sport", "=", ":" + str(port)).stdout.strip():
+                raise Error("Capture port occupied")
 
     def arm(self, transaction, seconds):
         unit = "tproxy-trial-" + transaction
@@ -112,8 +165,13 @@ class System:
                     "--timer-property=AccuracySec=1s", "/usr/bin/python3", "-B", WORKER, "expire", transaction)
         self.rt.cmd("systemctl", "is-active", "--quiet", unit + ".timer")
 
+    def units(self):
+        return (SERVICE, BACKEND) + ((DNS_SERVICE,) if "dns" in self.rt.device else ())
+
     def start(self):
         self.rt.cmd("systemctl", "start", SERVICE, timeout=50)
+        if "dns" in self.rt.device:
+            self.rt.cmd("systemctl", "start", DNS_SERVICE, timeout=20)
 
     def capture(self):
         if self.info(SERVICE).get("ActiveState") != "active" or self.info(BACKEND).get("ActiveState") != "active":
@@ -122,21 +180,22 @@ class System:
         return status["transaction"] if status["capture_active"] else None
 
     def abandoned(self):
-        states = {self.info(unit).get("ActiveState") for unit in (SERVICE, BACKEND)}
+        states = {self.info(unit).get("ActiveState") for unit in (SERVICE, BACKEND, DNS_SERVICE)}
         if not states <= {"inactive", "failed"}:
             return False
         with self.rt.lock():
-            if self.rt.nft() or self.rt.owned_rules() or self.rt.table_routes():
+            if self.rt.nft() or self.rt.divert() or self.rt.owned_rules() or self.rt.table_routes():
                 return False
             # Runtime archives a prior-boot owner only when all its resources are absent.
             self.rt.cleanup()
         return True
 
     def stop(self):
-        for unit in (SERVICE, BACKEND):
+        units = (DNS_SERVICE, SERVICE, BACKEND)
+        for unit in units:
             self.info(unit)
-        self.rt.cmd("systemctl", "stop", SERVICE, BACKEND, timeout=70)
-        for unit in (SERVICE, BACKEND):
+        self.rt.cmd("systemctl", "stop", *units, timeout=70)
+        for unit in units:
             if self.info(unit).get("ActiveState") not in ("failed", "inactive"):
                 raise Error("Services still active")
         with self.rt.lock():
@@ -197,9 +256,51 @@ def operate(action, path=DEVICE, seconds=None, transaction=None):
         raise Error("Unknown worker action")
 
 
+def dns_lease(rt):
+    from core import dns
+    owner = json.loads(rt.owner.read_text())
+    previous = None
+    while True:
+        try:
+            # Refresh only a table that still belongs to this capture transaction.
+            if not owns(rt.divert(), owner["token"]) or json.loads(rt.owner.read_text()) != owner:
+                raise Error("DNS table ownership changed")
+            failures = dns.lease_failures(rt.device["dns"], rt.listening)
+            if failures:
+                state = "unhealthy; DNS lease expires: " + ", ".join(failures)
+            else:
+                rt.cmd("nft", "-f", "-", data=dns.lease_commands(DIVERT, rt.device["dns"]["lease_resolvers"]))
+                state = "enabled"
+        except Error:
+            print("DNS table ownership changed; lease stopped", flush=True)
+            raise
+        except (OSError, ValueError, KeyError) as error:
+            state = "unhealthy; DNS lease expires: " + type(error).__name__
+        if state != previous:
+            print(state, flush=True)
+            previous = state
+        time.sleep(dns.LEASE_INTERVAL_SECONDS)
+
+
+def dns_health(gate, ledger):
+    from core import dns
+    record = ledger.read() if ledger.path.exists() else None
+    if not record or record["boot"] != gate.identity["boot_id"] or "dns" not in record["device"]:
+        return
+    rt = Capture(record["device"])
+    warnings = dns.health_warnings(rt.device["dns"], rt.status().get("dns_capture", False))
+    for warning in warnings:
+        print("<4>DNS_DEGRADED " + warning, flush=True)
+    if warnings:
+        raise SystemExit(1)
+    print("host DNS capture OK", flush=True)
+
+
 def run_worker(action):
-    gate = context(read_only=True) if action == "observe" else context()
+    gate = context(read_only=True) if action in ("observe", "dns-health") else context()
     ledger = Trial(gate.state, None, gate.identity["boot_id"])
+    if action == "dns-health":
+        return dns_health(gate, ledger)
     if action == "observe":
         safe_file(ledger.path, private=True)
     record = ledger.read()
@@ -244,6 +345,10 @@ def run_worker(action):
         else:
             raise Error("Backend listeners do not match service identity")
         health.supervise(rt)
+    elif action == "dns" and "dns" in rt.device:
+        if not record["capture"] and record["phase"] != "trial":
+            raise Error("Capture has not been verified")
+        dns_lease(rt)
     else:
         raise Error("Worker not supported for this profile")
 

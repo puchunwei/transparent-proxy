@@ -269,11 +269,12 @@ class ManifestContract(unittest.TestCase):
 
     def test_public_payload_excludes_private_material_and_legacy_launchers(self):
         for name in inst.FILES.values():
-            self.assertTrue(name.endswith((".py", ".service")))
+            self.assertTrue(name.endswith((".py", ".service", ".timer")))
             self.assertNotIn(name.split("/")[0], {"examples", "guard", "host", "policies", "reviews"})
         self.assertCountEqual([Path(name).name for name in inst.FILES.values() if name.endswith(".service")],
                               ["tproxy.service", "tproxy-core.service", "tproxy-observe.service",
-                               "tproxy-gate.service", "tproxy-bootstrap.service"])
+                               "tproxy-gate.service", "tproxy-bootstrap.service", "tproxy-dns.service",
+                               "tproxy-dns-health.service"])
 
     def directory_names(self):
         return {p.relative_to(self.prefix).as_posix() for p in self.prefix.rglob("*") if p.is_dir()}

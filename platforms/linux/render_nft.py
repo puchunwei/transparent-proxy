@@ -53,10 +53,12 @@ def render_capture(device, owner="preview"):
 '''
 
 
-def render_v2(device):
+def render_v2(device, owner="preview"):
     from core.config import validate_v2
 
     device = validate_v2(device)
+    if not isinstance(owner, str) or not re.fullmatch("[a-zA-Z0-9_]{1,64}", owner):
+        raise ValueError("Invalid nft ownership marker")
     capture, dns, gateway = device["capture"], device.get("dns"), device.get("gateway")
     if not dns and not gateway:
         return ""
@@ -87,6 +89,8 @@ def render_v2(device):
     def lines(rows):
         return '\n        '.join(rows)
     return f'''table ip tproxy_divert {{
+    comment "transparent-proxy-owner:{owner}"
+    chain owner_{owner} {{ }}
     {lines(sets)}
     chain premark {{
         type route hook output priority -158; policy accept;
