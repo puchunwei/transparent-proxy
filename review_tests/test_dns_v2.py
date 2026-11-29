@@ -141,6 +141,23 @@ class ResolverSchema(unittest.TestCase):
         lines = lambda text: [line for line in text.splitlines() if line.strip() and guard not in line]
         self.assertEqual(lines(drop), lines(direct))
 
+    def test_core_resolver_lookups_use_their_own_conntrack_zone(self):
+        # The exempt core's undiverted lookup must not leave a zone-0 entry another socket can reuse.
+        text = render_nft.render_v2(dict(resolver_device(), capture={"exclude_uid": 1860, "exclude_gid": 1861}))
+        resolver = "ip daddr @authorized_resolvers meta l4proto { tcp, udp } th dport 53"
+        record = "update @core_resolver_sockets { ip saddr . th sport } ct zone set 2"
+        self.assertIn("type filter hook output priority raw;", text)
+        self.assertIn(f"meta skuid 1860 meta skgid 1861 {resolver} {record}", text)
+        self.assertIn(f"meta skuid 1861 {resolver} {record}", text)
+        # Only replies addressed to a remembered core socket join the zone; diverted replies stay in zone 0.
+        self.assertIn("type filter hook prerouting priority raw;", text)
+        self.assertIn("ip saddr @authorized_resolvers meta l4proto { tcp, udp } th sport 53 "
+                      "ip daddr . th dport @core_resolver_sockets ct zone set 2", text)
+        self.assertIn("set core_resolver_sockets { type ipv4_addr . inet_service; flags dynamic,timeout; timeout 180s; }",
+                      text)
+        gateway_only = dict(minimal_device(), gateway={"destinations": [{"address": "10.23.0.20", "port": 443}]})
+        self.assertNotIn("ct zone set", render_nft.render_v2(gateway_only))
+
     def test_direct_backend_resolver_and_reserved_tags(self):
         runtime = controller.render_config(
             {"outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}],

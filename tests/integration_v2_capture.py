@@ -574,6 +574,50 @@ def tables_named(name):
                if row.get("table", {}).get("name") == name)
 
 
+def port_query(uid, gid, port):
+    """Send one DNS-shaped datagram from a fixed source port as the given identity; return the answer kind."""
+    code = (f"import os,socket;os.setgid({gid});os.setuid({uid});"
+            "s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);"
+            "s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);"
+            f"s.bind(('0.0.0.0',{port}));s.settimeout(3);"
+            "q=b'\\x12\\x34\\x01\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00'"
+            "+b''.join(bytes([len(x)])+x for x in b'reuse.example.test'.split(b'.'))+b'\\x00\\x00\\x01\\x00\\x01';"
+            f"s.sendto(q,('{PRIVATE}',53));a=s.recv(512);"
+            "n=a[3]&15;import struct;an=struct.unpack('!H',a[6:8])[0];"
+            "print('answer' if an else ('nxdomain' if n==3 else 'rcode%d'%n))")
+    result = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=10)
+    return result.stdout.strip() or "timeout"
+
+
+def reuse_profile(xray_binary, assets):
+    """A port the exempt core used for a resolver lookup must not let the next socket bypass the core."""
+    from core import dns, worker
+    label = "conntrack reuse"
+    device = {"schema_version": 2, "backend": "direct", "capture": {"lease_seconds": 15},
+              "dns": {"internal_resolvers": [PRIVATE], "lease_resolvers": [PRIVATE], "mode": "split",
+                      "fallback": "direct", "public_resolver": "1.1.1.1", "local_domains": ["domain:svc.example.test"],
+                      "sources": [CLIENT_PRIVATE.split("/")[0]]}}
+    rt, core, log, work = mapped_device("reuse", device, xray_binary, assets)
+    try:
+        wait_listening(rt.c["listen_port"], core)
+        wait_listening(rt.device["dns"]["port"], core)
+        rt.apply("all")
+        rt.cmd("nft", "-f", "-", data=dns.lease_commands(worker.DIVERT, rt.device["dns"]["lease_resolvers"]))
+        capture = rt.device["capture"]
+        # The synthetic resolver answers every name; the core answers an unknown non-local name
+        # through its unreachable DoH upstream, so "answer" means the query reached the resolver.
+        fresh = port_query(1000, 1000, 47001)
+        report(label, "ordinary user reaches the core", fresh != "answer", fresh)
+        core_side = port_query(capture["exclude_uid"], capture["exclude_gid"], 47002)
+        report(label, "core identity reaches the resolver directly", core_side == "answer", core_side)
+        reused = port_query(1000, 1000, 47002)
+        report(label, "ordinary user on the same port still reaches the core", reused != "answer", reused)
+        rt.cleanup()
+        clean_namespace(label + ": namespace clean")
+    finally:
+        finish(rt, core, log, work)
+
+
 def xray_profile(xray_binary):
     label = "xray backend"
     work = Path("/tmp/xray-source")
@@ -664,6 +708,7 @@ def main():
             run("/usr/bin/mount", "--bind", str(resolv), "/etc/resolv.conf")
             if args.assets:
                 fake_profile(args.xray, args.assets)
+                reuse_profile(args.xray, args.assets)
             xray_profile(args.xray)
         print(json.dumps({"result": "pass"}), flush=True)
     finally:
