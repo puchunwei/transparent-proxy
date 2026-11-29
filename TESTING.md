@@ -1,34 +1,34 @@
-# Testing
+# 测试
 
-Run the public suites from the repository root.
+在仓库根目录运行公开测试套件。
 
 ```sh
 ./run-tests.sh
 ```
 
-The default run checks **254 base and adapter + 27 compatibility + 174 public review = 455 tests**. The first five suites contain 30 base, 144 guard, 57 host, 11 observation and 12 gateway tests. All seven suites use synthetic inputs and report their own counts. A skipped test or an unexpected count fails the run. Use `TPROXY_TEST_ARTIFACTS` to choose a writable scratch directory.
+默认共执行 **455 项测试**，包括 254 项基础及适配器测试、27 项兼容性测试和 174 项公开发布检查。前五个套件分别覆盖基础功能（30 项）、出口锁（144 项）、主机（57 项）、观测（11 项）和网关（12 项）。七个套件各自使用合成输入并报告数量。出现跳过用例或数量与预期不符时，脚本报错退出。可以用 `TPROXY_TEST_ARTIFACTS` 指定可写的临时目录。
 
-## Pre-release word check
+## 发布前私有词表检查
 
-Keep site-specific terms and addresses in a mode-0600 file outside the repository, one term per line. The public gate stores generic matching rules and the reviewed address allowlist. Set `PRIVATE_WORDLIST` to the external file and run the full suite before publishing.
+将站点专用名称和地址逐行写在仓库外的私有文件中，权限设为 0600。公开发布检查使用通用匹配规则和经过审核的地址允许列表。发布前，将 `PRIVATE_WORDLIST` 设为上述私有文件路径，运行整个套件。
 
 ```sh
 TPROXY_REVIEW_FORBIDDEN="$(cat "$PRIVATE_WORDLIST")" ./run-tests.sh
 ```
 
-## Private v1 parity
+## v1 私有配置一致性
 
-An operator supplies `TPROXY_PARITY_DEVICE` and `TPROXY_PARITY_GOLDEN` as paths to protected files outside the checkout. The v1 device points to the operator-managed backend source. Supply the independent `TPROXY_V1_RESOLVER`, and `TPROXY_V1_SUFFIX` for modes that use the fixed domain profile. Use an ordinary-user shell with read access to the authorized inputs.
+运维人员使用 `TPROXY_PARITY_DEVICE` 和 `TPROXY_PARITY_GOLDEN` 分别指定仓库外受保护的设备文件和预期结果。v1 设备文件指向运维人员管理的后端源配置。另行提供 `TPROXY_V1_RESOLVER`。使用固定域名配置的模式还需要 `TPROXY_V1_SUFFIX`。请在可以读取已授权输入的普通用户终端中运行。
 
 ```sh
 ./run-tests.sh --parity
 ```
 
-Require **455 + 4 OK**, with zero skipped tests. Missing inputs, skipped assertions or changed hashes fail the gate. Keep this check in an authorized private environment. Public CI uses synthetic examples. Installation tests exercise temporary prefixes. Systemd ordering, timer delivery and network restoration need a VM trial. [Compatibility record](docs/compatibility.md)
+验收标准为 **455 + 4 OK**，跳过数为零。缺少输入、断言被跳过或摘要发生变化都会导致失败。这组检查在获授权的私有环境中执行，公共 CI 使用合成示例。安装测试使用临时安装前缀。systemd 的启动顺序、定时器实际触发和网络恢复应在虚拟机中试运行验证。[兼容性记录](docs/compatibility.md)
 
-## Real-kernel capture check
+## 真实内核截流检查
 
-`tests/integration_v2_capture.py` applies the same nft rules, policy routing and direct Xray backend that `tproxy up` installs, inside throwaway namespaces. Run it as an ordinary user; the unprivileged user namespace cannot change the host network:
+`tests/integration_v2_capture.py` 在临时命名空间中应用与 `tproxy up` 相同的 nft 规则、策略路由和 Xray 直连后端。普通用户可按以下方式运行。权限限制在新建的用户命名空间内。
 
 ```sh
 unshare --user --map-root-user --net --mount \
@@ -37,6 +37,13 @@ unshare --user --map-root-user --net --mount \
   --xray /path/to/xray --assets /path/to/xray/assets
 ```
 
-The script refuses to start in the host network or mount namespace, or in a namespace that is not empty. For the default identifiers and for a custom set it checks TCP and UDP capture, UDP replies from the original destination, untouched private destinations, lease expiry, renewal and exact cleanup, With `--assets` (the Xray directory holding `geoip.dat`) it also runs split host DNS with both fallbacks: the real lease checks, diversion of system DNS to the core, local names answered through it, behavior while the lease is absent and removal of the DNS table. It ends with `{"result": "pass"}`. It needs a kernel with nftables TPROXY and unprivileged user namespaces, and takes about a minute.
+脚本会拒绝在宿主机的网络命名空间、挂载命名空间或非空的测试命名空间中启动。它分别使用默认标识和一组自定义标识，验证 TCP 和 UDP 截流、UDP 回包的源地址与原目标一致、私有目标继续直连、租约过期与续租，以及清理后的资源状态。指定 `--assets`（含 `geoip.dat` 的 Xray 数据目录）后，还会实测主机分流 DNS 的两种回退模式，覆盖租约探测、系统 DNS 查询转交核心、本地域名应答、租约缺失时的行为和 DNS 表清理。成功时最后输出 `{"result": "pass"}`。测试依赖支持 nftables TPROXY 和非特权用户命名空间的内核，耗时约一分钟。
 
-The reduced-privilege core needs a second user ID, which an unprivileged user namespace cannot map. `sudo python3 -I -B tests/integration_v2_capture.py ... --launch-mapped` uses root only to create a user namespace that maps IDs 0-65535 to host IDs 100000-165535 (it refuses if any account uses that range), then runs the same check inside it. This adds: the core running as `capture.exclude_uid`/`exclude_gid` with only its three capabilities, FakeDNS end to end (a pool answer, a connection to it reaching the named service through the core's own exempted lookup), a host-name exclusion staying direct, an ordinary socket reusing the core's source port still reaching the core, a container behind source NAT on that port still getting its answer, the xray backend leaving through a SOCKS proxy outbound, and a preserved SOCKS inbound using the same proxy. Compare the host's policy rules, routes, links and nft tables before and after a run.
+低权限核心需要第二个用户 ID，普通用户创建的命名空间无法完成所需的映射。`sudo python3 -I -B tests/integration_v2_capture.py ... --launch-mapped` 使用 root 创建用户命名空间，把其中的 ID 0 至 65535 映射到主机 ID 100000 至 165535。若主机账号已占用此范围则拒绝执行，映射成功后在命名空间中运行测试。这种方式还会验证以下行为。
+
+- 核心以 `capture.exclude_uid` 和 `exclude_gid` 运行，只持有配置要求的三项能力。
+- FakeDNS 返回池内地址。连接该地址时，核心经豁免的解析路径还原域名并到达对应服务。
+- 排除列表中的主机名保持直连。普通套接字复用核心源端口后仍经核心处理，使用同一端口的源 NAT 容器也能收到应答。
+- Xray 后端经 SOCKS 代理出站，保留的 SOCKS 入站同样使用该代理。
+
+请对照运行前后宿主机的策略规则、路由、网络接口和 nft 表。

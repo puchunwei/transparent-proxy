@@ -1,24 +1,24 @@
-# Design
+# 设计
 
-`cli.py` exposes `doctor`, `init`, `render`, `up`, `commit`, `off` and `uninstall`. The renderer takes an operator device and an optional Xray source. It returns nft text and backend JSON. A direct profile generates its source in memory. An external-source profile reads its source explicitly. Rendering requires neither root nor a network connection.
+`cli.py` 提供 `doctor`、`init`、`render`、`up`、`commit`、`off` 和 `uninstall` 等命令。渲染器根据运维人员提供的设备配置和可选的 Xray 源配置生成 nft 规则文本与后端 JSON。直连模式在内存中生成源配置，外部配置模式读取显式指定的源文件。渲染可以由普通用户离线完成。
 
-| Component | Responsibility |
+| 组件 | 职责 |
 | --- | --- |
-| `core/config.py` | Check v2 fields and produce normalized ports, marks, resolver lists and optional gateway endpoints |
-| `platforms/linux/` | Render matching nft rules, transparent listeners and Xray routing |
-| `core/state.py` | Serialize authorization, bind it to the boot and enforce a monotonic deadline |
-| `core/worker.py` | Preflight resources, arm systemd expiry, start the backend, verify its listener and supervise capture |
-| `tproxy/runtime.py` | Track nft and policy-route ownership, renew the capture lease and verify cleanup |
-| `core/installation.py` | Install a fixed file list and verify it against a prefix-bound manifest |
+| `core/config.py` | 校验 v2 字段，规范化端口、标记、解析器列表和可选的网关目标 |
+| `platforms/linux/` | 生成相互匹配的 nft 规则、透明监听与 Xray 路由 |
+| `core/state.py` | 序列化授权，将授权绑定到本次开机，使用单调时钟控制截止时间 |
+| `core/worker.py` | 预检资源，设置 systemd 到期定时器，启动后端，核对监听并监督截流 |
+| `tproxy/runtime.py` | 记录所持有的 nft 和策略路由资源，为截流续租并验证清理结果 |
+| `core/installation.py` | 按固定清单安装文件，并用绑定到安装前缀的清单校验文件 |
 
-## Traffic path
+## 流量路径
 
-The output chain selects eligible IPv4 TCP and UDP traffic from the active timeout set. Captured packets receive a mark. A policy rule routes that mark to loopback, where TPROXY hands the connection to Xray. Marked backend connections and established replies avoid recursive capture. The host capture rules exempt local destinations, specified address ranges and DNS traffic.
+输出链根据带超时的活动集合选择符合条件的 IPv4 TCP 和 UDP 流量，并为截获的数据包打标。策略路由将带此标记的数据包送到回环接口，由 TPROXY 将连接交给 Xray。后端连接自带的标记和对已建立连接回包的识别，可以防止循环截流。主机截流规则会放行本地目标、指定地址段和 DNS 流量。
 
-The optional v2 DNS renderer matches the configured resolver set and a second timeout set before redirecting queries. The backend accepts only the authorized resolver addresses and port 53 on that listener. Gateway diversion similarly enumerates destination-address and TCP-port pairs. These two profiles currently support offline rendering.
+可选的 v2 DNS 规则会单独匹配已配置的解析器和第二个带超时的集合，再重定向查询。该监听仅接受原目标为获准解析器地址、目标端口为 53 的流量。网关转发则逐项匹配目标地址与 TCP 端口组合。两种配置都支持离线渲染。主机 DNS 支持现场试运行，网关目标当前只支持预览。[配置](CONFIGURATION.md)
 
-## Trial lifecycle
+## 试运行生命周期
 
-The operator lock serializes start, commit, expiry and shutdown. Start records the boot and transaction ID, arms an independent timer, then starts the services. Readiness checks the installed backend's listener and capture identity. Commit checks the deadline and active capture transaction. A queued expiry only removes the same uncommitted trial.
+操作锁使启动、提交、到期处理和关闭依次执行。启动时先记录本次开机和事务标识，设置独立定时器，再启动服务。就绪检查核对已安装后端的监听和当前接管标识。提交时重新核对截止时间和活动事务。已经排队的到期操作只会清理标识匹配、尚未提交的那一次试运行。
 
-The capture lease and the rollback deadline serve different purposes. Lease expiry removes new traffic from capture eligibility. Trial expiry stops services and removes verified resources. On conflicting ownership, cleanup retains evidence for the operator. [Security](SECURITY.md)
+截流租约过期后，新流量会退出截流范围。试运行到达回退截止时间后，服务停止，已核实归属的资源随之移除。若资源归属冲突，清理程序会保留现场证据供运维人员核查。[安全](SECURITY.md)

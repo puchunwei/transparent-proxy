@@ -1,28 +1,29 @@
-# Compatibility and review
+# 兼容性与验收记录
 
-This checkout targets Linux IPv4. The macOS implementation is planned.
+当前实现面向 Linux IPv4，macOS 实现在计划中。
 
-On 2026-11-29 with Python 3.11.13, the public suites passed 251 base and adapter tests, 27 compatibility tests and 118 public review tests (396 total, zero skips, exit code 0 per run) under umask `0002` and `0022`, and again with the private wordlist under `0002`. After the temporary-prefix install, initialization, ordinary uninstall and purge, the prefix contained 0 files, 0 symbolic links and 0 directories. The installed CLI ran `migrate-config`.
+2026-11-29，在 Python 3.11.13 上使用 `0002`、`0022` 两种 umask 分别运行了 251 项基础与适配器测试、27 项兼容性测试和 118 项公开审查测试，每轮 396 项通过、0 项跳过、退出码 0。随后以 `0002` 加载私有词表再次通过。临时前缀经过安装、初始化、常规卸载和清除后，文件、符号链接、子目录数量均为 0。已安装的 CLI 成功运行 `migrate-config`。
 
-| Check | Evidence and scope |
+| 检查 | 证据与适用范围 |
 | --- | --- |
-| Original suites | Five suites cover the Linux adapters and the legacy runtime using synthetic inputs. |
-| Compatibility suite | Covers default and explicit paths, startup authorization, ownership, refusal and recovery reporting. |
-| Public CLI and schema | Synthetic direct and external-source rendering, separate DNS lease authorization, parameter overrides, health checks, expected host name, legacy device migration and invalid input. |
-| Installer | Temporary-prefix installation, invocation of the installed CLI, idempotency, integrity checks, ordinary uninstall and registered configuration purge. |
-| Transaction | Local tests simulate the service manager and kernel. They check timer arming, capture identity, expiry, commit, off and rollback after an error. |
-| Private v1 parity | Passed on 2026-11-29 in the operator's private environment for this checkout: source, backend and nft hashes and the structural assertions matched the reference. |
-| Real-kernel v2 capture | Passed on 2026-11-29 in unprivileged namespaces on Linux 5.10, nftables 1.0.4, iproute2 6.2.0 and Xray 26.4.25 for the default and a custom identifier set: TCP and UDP capture, original UDP peer, private destinations untouched, lease expiry and renewal, exact cleanup. Split host DNS with `drop` and `direct` fallback: real lease checks, diversion of system DNS to the core, local names answered, unleased behavior and DNS table removal. In a mapped user namespace: the core as `exclude_uid`/`exclude_gid` with `CAP_NET_ADMIN`, `CAP_NET_RAW` and `CAP_NET_BIND_SERVICE` only, FakeDNS end to end, host-name exclusion, the xray backend through a SOCKS proxy outbound, a preserved SOCKS inbound, and the bundled egress lock in front of a running capture: core proxy traffic admitted, native traffic that bypasses capture dropped, and reapplying the lock replacing its table in one transaction. Host policy rules, routes, links, nft tables, mounts and `/etc/resolv.conf` were unchanged. Host policy rules, routes, links and nft tables were unchanged. |
-| Durable startup and gate policy | Unit-tested with synthetic inputs: enable only from a committed trial of the installed device, device pinning, startup refusal after an edited device, gate mode by durable intent and Docker mode, and the explicit network only in explicit mode. Boot ordering on a real host is pending with the VM check below. |
-| Core resolver lookups and conntrack reuse | Found on the live host: about 1 in 115 system lookups of protected names got a real address instead of a FakeDNS one. The exempt core's own lookups left undiverted conntrack entries; a later socket reusing the same source port within the entry's lifetime inherited the entry, because NAT is decided only for its first packet. The original direction of the core's resolver lookups now uses conntrack zone 2; replies stay in the default zone. A first version also moved replies to zone 2 and broke DNS for masqueraded containers whose source port matched one the core had used: their replies were classified into zone 2 and lost. It was found on the live host after an in-place upgrade and rolled back with the upgrade manager. The mapped kernel check covers both: without a zone rule the reused port bypasses the core, with the reply zone a container behind source NAT on the core's port gets no answer, and only the current rule passes both. |
-| Live replacement of a legacy deployment | On 2026-11-29 one Linux 5.10 container host moved from the legacy deployment to this tree with the xray backend, FakeDNS host DNS, explicit listeners, host-name exclusions, audit and the bundled egress gate. Without a reboot: the running backend matched the legacy renderer for DNS, FakeDNS, inbounds and routing; capture, DNS lease, explicit HTTP and SOCKS listeners, local services, the expected exit address, the egress lock and inbound connections to local services all worked; committed trials ignored their expiry timers. The capture table omits the legacy `sport @server_ports` exemption and the DNS table omits drop rules for retired FakeDNS pools. Durable startup after a reboot is still pending. |
-| In-place upgrade | Release lookup, checksum, unpacking and the build script are tested offline with a fake GitHub; the archive of a commit installs exactly the release of its source tree. Staging-prefix tests with a simulated host: file replacement and manifest update, idempotent restore of an interrupted replacement, refusal of modified or foreign files and of active removed units, rollback after unhealthy capture, a failed start, a failed site check or a stop request, gate reapplication, and a report when the previous release cannot start either. The live result is recorded below once a host has been upgraded with it. |
-| Ubuntu 22.04/24.04 and packet path | Pending on a disposable IPv4 VM with systemd, Xray and console access. Verify systemd ordering, connectivity during trial, timer delivery and restoration after off. |
+| 原始测试 | 五组测试用合成输入覆盖 Linux 适配器和旧版运行时。 |
+| 兼容性 | 覆盖默认与显式路径、启动授权、归属判定、拒绝执行和恢复报告。 |
+| 公开 CLI 与配置格式 | 包含直连和外部源的合成渲染、独立 DNS 租约授权、参数覆盖、健康检查、期望主机名、旧设备迁移和无效输入。 |
+| 安装器 | 在临时前缀验证安装、调用已安装命令、重复执行、完整性检查、常规卸载和清除登记配置。 |
+| 事务 | 模拟服务管理器和内核，验证定时器设置、接管身份、到期、提交、关闭及异常后的回退。 |
+| 私有 v1 一致性 | 2026-11-29 使用私有环境验证本次检出，源文件、后端和 nft 摘要以及结构断言均与参考结果一致。 |
+| v2 真实内核截流 | 2026-11-29 在 Linux 5.10、nftables 1.0.4、iproute2 6.2.0 和 Xray 26.4.25 的非特权命名空间中验证默认和自定义标识。覆盖 TCP/UDP 截流、原始 UDP 对端、内网目的地直连、租约到期/续租及按归属清理。分流 DNS 验证 `drop` 和 `direct` 回退、真实租约、系统 DNS 转发到核心、本地域名应答、失去租约后的行为和 DNS 表清理。映射用户命名空间验证核心以 `exclude_uid`/`exclude_gid` 运行，仅保留 `CAP_NET_ADMIN`、`CAP_NET_RAW`、`CAP_NET_BIND_SERVICE`。FakeDNS 端到端、按主机名排除、Xray 经 SOCKS 出站、保留 SOCKS 入站均通过。出口锁允许核心代理流量，丢弃绕过接管的原生流量；重设出口锁以一个事务替换其表。比对了宿主策略规则、路由、链路、nft 表、挂载和 `/etc/resolv.conf`。 |
+| 持久启动和出口锁策略 | 合成测试验证从已安装设备的已提交试运行启用、固定设备摘要、设备编辑后拒绝启动、按持久化意图和 Docker 模式选择出口锁，以及仅在显式模式使用专用网络。实机开机顺序仍待冷启动验收。 |
+| 核心解析与连接跟踪复用 | 实机曾观察到受保护域名约每 115 次系统查询中有一次返回池外真实地址。核心免截流的查询留下连接跟踪条目，其他套接字在有效期内复用源端口时继承首包的 NAT 决策。修复将核心查询的原始方向放入 conntrack zone 2，响应仍在默认区。初版曾将回包也归入 zone 2，导致经源 NAT 的容器复用端口时收不到响应，现场已用升级管理器回退。映射内核测试分别覆盖漏截流和容器响应丢失两个回归。 |
+| 旧部署现场替换 | 2026-11-29，一台 Linux 5.10 容器宿主机切换到公开版，启用了 Xray 后端、宿主 FakeDNS、显式监听、域名排除、审计和出口锁。热切换时 DNS、FakeDNS、入站和路由渲染与旧实现一致。截流、DNS 租约、HTTP/SOCKS 监听、本机服务、预期出口、出口锁和入站业务均已验证；已提交的试运行在原定时器到期后仍然有效。截流表移除了旧的 `sport @server_ports` 豁免，DNS 表清除了已退役地址池的丢弃规则。 |
+| 五服务现场升级 | 2026-11-29，通过 `tproxy upgrade` 经 v0.2.3 升级到 v0.3.0 的五服务布局。升级完成和维护窗口内核心热重启后，站点两次验收均为 14/14。宿主机整机重启验收待安排。 |
+| 原地升级 | 用模拟 GitHub 的离线测试覆盖版本查找、校验、解包和构建。提交归档安装后与该版本源码生成的结果一致。模拟宿主的临时前缀测试覆盖文件替换、清单更新、中断后幂等恢复，遇到外来或被修改的文件、待退役活动单元时拒绝执行。另验证接管不健康、启动或站点验收失败、停止请求时回退，出口锁重新应用以及上一版本也无法启动时的报告。 |
+| Ubuntu 22.04/24.04 和数据包路径 | 待在带 systemd、Xray 和控制台的一次性 IPv4 虚拟机上验证开机顺序、试运行连通性、定时器触发及关闭后的恢复。 |
 
-Use [Testing](../TESTING.md) to reproduce the local checks. The [VM procedure](quickstart.md) describes the independent live test. An authorized VM tester should record the distribution, kernel, systemd and Xray versions, prior rules, routes, test traffic and final inventories.
+本地复现步骤见[测试说明](../TESTING.md)。独立现场验证见[虚拟机试运行](quickstart.md)。请记录发行版、内核、systemd 与 Xray 版本，以及变更前规则、路由、测试流量和最终清单。
 
-## Review scope
+## 审查范围
 
-The [candidate file inventory](public-files.txt) is the list of files intended for the first commit. The public-tree test compares it with Git's candidate names before opening any file. The manifest in the installer separately lists the smaller installed runtime. The legacy Python package supplies runtime functions used by the worker.
+[候选文件清单](public-files.txt)列出了首次提交的预期文件。公开仓库测试先比对 Git 候选路径与清单，再打开文件。安装器另有一份较小的运行时安装清单。保留的旧版 Python 包仍向工作进程提供运行时函数。
 
-The v1 resolver and fixed-domain authorization inputs come from the operator. Validate them independently of the proposed device. The public trial implementation accepts the v2 direct IPv4 host profile. DNS diversion, gateway destinations and externally supplied backend configurations currently support offline rendering. Future deployment decisions require the private render comparison and VM observations above.
+v1 的解析器和固定域名授权由运维人员从独立来源提供，并与待审批设备配置分别校验。v2 的 IPv4 直连宿主配置支持试运行，DNS 转发、网关目的地和外部后端也可先离线渲染。部署其他配置前，请按上表完成相应的私有渲染对照与虚拟机实测。

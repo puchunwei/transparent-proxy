@@ -1,20 +1,15 @@
-# Troubleshooting
+# 故障排查
 
-| Symptom | What to check |
+| 现象 | 检查方法 |
 | --- | --- |
-| `doctor` fails | Check Linux, executable availability and permissions. Run `tproxy doctor --dependencies-only` to separate executable discovery from configuration rendering |
-| `render` rejects a device | Check integer schema version, backend type, unknown keys, port conflicts and duplicate marks. A v2 DNS device needs matching candidate and authorized resolver sets |
-| A v1 render rejects a previously valid device | Supply the deployment's independent exact resolver and, when the selected mode requires it, its fixed suffix. Run an ordinary-user render with authorized access to inputs |
-| `up` rejects a profile | Check the installed config path, ownership and manifest, local IPv4-only direct scope, service and listener state, and conflicting routing marks |
-| Capture loses connectivity | Run `tproxy off` from the VM console or allow the armed trial deadline to expire. Check both service units and verify your original endpoint and route inventory |
-| `commit` rejects a running trial | Check the current boot, deadline, unit state and capture transaction. An expired or changed trial needs orderly cleanup before another trial |
-| Uninstall refuses a file | Compare the recorded hash, mode, symlink target and prefix identity to the installed file. Preserve modified data for review, then restore a known owned file before retrying |
+| `doctor` 失败 | 核实系统为 Linux，并检查可执行文件和权限。用 `tproxy doctor --dependencies-only` 单独检查依赖，再检查配置渲染。 |
+| `render` 拒绝设备配置 | 核对整数格式版本、后端类型、未知字段、端口冲突和重复的标记。v2 DNS 的候选解析器集合必须与授权集合一致。 |
+| v1 设备曾可渲染，现在被拒绝 | 从独立可信来源提供部署使用的确切解析器，以及该模式要求的固定后缀。以有权读取输入的普通用户重新渲染。 |
+| `up` 拒绝配置 | 检查已安装配置路径、所有权和安装清单，核对本机 IPv4 直连范围，检查服务、监听器及路由标记冲突。 |
+| 接管后连接中断 | 在虚拟机控制台执行 `tproxy off`，或等已设置的试运行期限到期。检查两个服务，并与原有端点和路由清单比较。 |
+| `commit` 拒绝运行中的试用事务 | 检查本次开机标识、截止时间、单元状态和接管事务。先妥善清理到期或已变化的试运行，再开始新的试运行。 |
+| 卸载时拒绝处理文件 | 将文件与记录中的摘要、权限、符号链接目标和安装前缀身份比较。保留修改内容供复核，恢复已知归属的文件后重试。 |
 
-In the trial VM, `systemctl status tproxy.service tproxy-core.service` and `journalctl -u tproxy.service -u tproxy-core.service` provide lifecycle evidence. Redact local details before sharing diagnostics. If ownership cleanup fails, preserve the manifest and authorization ledger and compare the specific table, rule and route against the initial inventory. [Design](../DESIGN.md)
+在试用虚拟机中，通过 `systemctl status tproxy.service tproxy-core.service` 及 `journalctl -u tproxy.service -u tproxy-core.service` 查看服务生命周期。分享诊断信息前请脱敏。归属校验导致清理失败时，保留安装清单和授权账本，逐项比对初始快照中的表、规则和路由。见[设计说明](../DESIGN.md)。
 
-During an authorized trial or committed run, `tproxy observe` prints one
-read-only JSON snapshot. The record contains the authorization
-phase, capture generation and three booleans, `table_present`, `policy_present` and
-`capture_active`. The last field requires the live ownership token to match the
-current authorization. An authorization change during sampling discards the
-sample. Each kernel query has an eight-second timeout.
+在已授权的试运行或已提交的接管期间，`tproxy observe` 输出一份只读 JSON 快照，其中包含授权阶段、接管标识和 `table_present`、`policy_present`、`capture_active` 三个布尔字段。`capture_active` 要求内核中的归属标记与当前授权一致。采样期间授权发生变化会丢弃该样本，每次内核查询的超时为八秒。

@@ -1,17 +1,17 @@
-# Security
+# 安全
 
-## Deployment boundaries
+## 部署边界
 
-Use root-controlled binaries, installation directories and a private installed device. Preflight checks for existing systemd services, route or mark collisions, the capture table and an occupied listener. The worker rejects an IPv6 default route outside capture coverage. Start trials in a disposable IPv4 Linux VM with independent console access.
+使用由 root 控制的可执行文件和安装目录，并以私有权限保存已安装的设备配置。启动预检会检查已有的 systemd 服务、路由或标记冲突、截流表与监听端口占用。若存在超出截流范围的 IPv6 默认路由，工作进程会拒绝启动。请先在具备独立控制台的临时 IPv4 Linux 虚拟机中试运行。
 
-An active lease gates host capture. If renewal stops, eligible traffic can resume using ordinary host routing after lease expiry. Treat egress restrictions, container protection and site-specific firewall controls as separate deployment responsibilities. [Design](DESIGN.md)
+主机仅在截流租约有效期间接管流量。续租中断、租约到期后，原本符合截流条件的流量可能重新走普通主机路由。部署时需单独配置出口限制、容器保护和站点防火墙策略。[设计](DESIGN.md)
 
-## Data handling
+## 数据处理
 
-A backend render can contain node details or credentials from the selected external source. Use a private output directory, set `umask 077` and share only synthetic examples or hashes. Keep live device files, source configs, parity references and operational logs outside the checkout and outside public CI.
+外部 Xray 源生成的后端配置可能含有节点信息或凭据。请使用私有输出目录，设置 `umask 077`，对外仅分享合成示例或摘要。现场设备配置、源配置、兼容性对照文件和运行日志应留在仓库与公共 CI 之外。
 
-Only trusted operators should supply v1 authorization values. Use a clean, ordinary-user environment for offline compatibility checks. A privilege-transition invocation ignores the inherited profile. [Migration](docs/migration.md)
+v1 授权值应由可信运维人员提供。离线兼容性检查应在干净的普通用户环境中运行。发生权限切换时，命令会忽略继承的配置。[迁移](docs/migration.md)
 
-## Ownership and recovery
+## 资源归属与恢复
 
-Stop an active trial with `tproxy off`. The runtime checks the boot ID, network namespace, nft owner and policy-route parameters before cleanup. On a mismatch preserve the ownership ledger for inspection from the VM console. Uninstall verifies each recorded file against the manifest and normally preserves the initialized device. [Troubleshooting](docs/troubleshooting.md)
+使用 `tproxy off` 停止活动的试运行。清理前，运行时会核对开机标识、网络命名空间、nft 资源所有者及策略路由参数。若任一项不匹配，请保留资源归属记录，通过虚拟机控制台检查。卸载时会按安装清单校验每个登记文件，默认保留初始化生成的设备配置。[故障排查](docs/troubleshooting.md)
