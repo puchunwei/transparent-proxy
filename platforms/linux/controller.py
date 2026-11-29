@@ -69,18 +69,25 @@ def render_inbounds(source, settings):
  flag=settings.get('preserve_source_inbounds',False)
  if type(flag) is not bool:raise ValueError('Invalid inbound preservation flag')
  listen_port=PORT
+ socks_view=settings
  if 'schema_version' in settings:
   from core.config import legacy_device, validate_v2
   if not legacy_device(settings):
-   listen_port=validate_v2(settings)['capture']['tproxy_port']
+   v2=validate_v2(settings)
+   listen_port=v2['capture']['tproxy_port']
+   # v2 listeners map onto the same explicit-listener rendering as the legacy keys.
+   listeners=v2.get('listeners',{})
+   flag=listeners.get('preserve_source_inbounds',False)
+   socks=listeners.get('socks')
+   socks_view={'socks_address':socks['address'],'socks_port':socks['port']} if socks else {}
  inbounds=[{'tag':'transparent','listen':'127.0.0.1','port':listen_port,'protocol':'dokodemo-door',
   'settings':{'network':'tcp,udp','followRedirect':True},
   'sniffing':{'enabled':True,'destOverride':['http','tls','quic'],'routeOnly':False},
   'streamSettings':{'sockopt':{'tproxy':'tproxy'}}}]
- if settings.get('socks_address'):
-  address=ipaddress.IPv4Address(settings['socks_address'])
+ if socks_view.get('socks_address'):
+  address=ipaddress.IPv4Address(socks_view['socks_address'])
   private=[ipaddress.IPv4Network(n) for n in ('10.0.0.0/8','100.64.0.0/10','169.254.0.0/16','172.16.0.0/12','192.168.0.0/16')]
-  port=settings.get('socks_port',10808)
+  port=socks_view.get('socks_port',10808)
   if not any(address in network for network in private) or type(port) is not int or not 1<=port<=65535:raise ValueError('Unsafe private SOCKS endpoint')
   inbounds.append({'tag':'docker-private-socks','listen':str(address),'port':port,'protocol':'socks',
     'settings':{'auth':'noauth','udp':True,'ip':str(address)},

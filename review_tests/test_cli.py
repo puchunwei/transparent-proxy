@@ -189,8 +189,8 @@ class WorkerContract(unittest.TestCase):
                 gateway = {"gateway": {"destinations": [{"address": "10.44.0.1", "port": 443}]}}
                 with self.assertRaises(state.Error):
                     worker.supported({**device, **gateway})
-                with self.assertRaises(state.Error):
-                    worker.supported({**device, "backend": "xray", "source_config": "/etc/xray/config.json"})
+                xray = {**device, "backend": "xray", "source_config": "/etc/xray/config.json"}
+                self.assertEqual(worker.supported(xray)["backend"], "xray")
                 dns = {**device, "dns": {"internal_resolvers": ["10.44.0.2"], "lease_resolvers": ["10.44.0.2"]}}
                 self.assertEqual(worker.supported(dns)["dns"]["mode"], "relay")
                 text = worker.Capture(dns).render(token="fixture")

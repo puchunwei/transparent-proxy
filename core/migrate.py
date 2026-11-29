@@ -20,15 +20,10 @@ LAYOUT = {
 INFORMATIONAL = {
     "proxy_label": "Descriptive label without runtime behavior.",
 }
-DEFERRED = {
-    "expected_exit_ip": ("audit", "Egress address auditing is not in the public runtime yet."),
-    "native_public_udp_baseline": ("audit", "Baseline auditing is not in the public runtime yet."),
-    "policy_update_file": ("policy-maintenance", "Policy maintenance transactions are not in the public runtime yet."),
-    "bypass_hosts": ("capture-exclusions", "Public capture rules do not resolve or exclude host names yet."),
-    "socks_port": ("explicit-listeners", "Explicit SOCKS and HTTP listeners are not rendered for v2 yet."),
-    "socks_address": ("explicit-listeners", "Explicit SOCKS and HTTP listeners are not rendered for v2 yet."),
-    "preserve_source_inbounds": ("explicit-listeners", "Explicit SOCKS and HTTP listeners are not rendered for v2 yet."),
-}
+# Every legacy key now has a v2 equivalent; the classification stays for future keys.
+DEFERRED = {}
+PINNED_NATIVE_UDP = {"required": False, "status": "unavailable", "reason": "platform-native-baseline"}
+POLICY_UPDATE_PATH = "/etc/transparent-proxy/policy-update.json"
 # The unified plain host DNS is the only legacy DNS form with a v2 equivalent.
 MANAGED_PLAIN = {"port", "source", "local_domains", "plain", "legacy_compat", "fake_pool", "search_suffixes"}
 POLICY_KEYS = {"internal_servers", "public_server", "bootstrap_domains"}
@@ -79,6 +74,10 @@ def migrate_v1(device):
         raise ValueError("Only schema version 1 devices can be migrated")
 
     draft = {"schema_version": 2, "backend": "direct"}
+    # Fields that depend on the backend validate against the legacy source when there is one.
+    draft_base = ({"schema_version": 2, "backend": "xray", "source_config": device["source_config"]}
+                  if isinstance(device.get("source_config"), str) and device["source_config"].startswith("/") else
+                  {"schema_version": 2, "backend": "direct"})
     checks = {}
     report = []
     dns, dns_note = legacy_dns(device) if {"managed_dns", "policy_dns"} & set(device) else (None, "")
@@ -132,6 +131,68 @@ def migrate_v1(device):
                 report.append(_entry(key, "unsupported", note=dns_note))
             else:
                 report.append(_entry(key, "mapped", "dns", note=dns_note))
+        elif key == "bypass_hosts":
+            hosts = [h.lower().rstrip(".") for h in value] if isinstance(value, list) and all(isinstance(h, str) for h in value) else None
+            try:
+                validate_v2(dict(draft_base, exclusions={"hosts": hosts}))
+            except (ValueError, TypeError):
+                hosts = None
+            if hosts is None:
+                report.append(_entry(key, "unsupported", note="Host names must be valid DNS names, at most 32."))
+            else:
+                if hosts:
+                    draft.setdefault("exclusions", {})["hosts"] = hosts
+                report.append(_entry(key, "mapped", "exclusions.hosts",
+                                     note="Resolved to IPv4 addresses just before activation and excluded from capture."))
+        elif key in ("socks_address", "socks_port"):
+            address = device.get("socks_address")
+            if address is None:
+                report.append(_entry(key, "equivalent", note="No private SOCKS listener is configured in either schema."))
+            else:
+                socks = {"address": address, "port": device.get("socks_port", 10808)}
+                try:
+                    validate_v2(dict(draft_base, listeners={"socks": socks}))
+                except (ValueError, TypeError):
+                    report.append(_entry(key, "unsupported", note="The SOCKS listener needs a private IPv4 address and port."))
+                else:
+                    draft.setdefault("listeners", {})["socks"] = socks
+                    report.append(_entry(key, "mapped", "listeners.socks"))
+        elif key == "preserve_source_inbounds":
+            if value is False:
+                report.append(_entry(key, "equivalent", note="Source inbounds are not preserved in either schema."))
+            elif value is True and isinstance(device.get("source_config"), str):
+                draft.setdefault("listeners", {})["preserve_source_inbounds"] = True
+                report.append(_entry(key, "mapped", "listeners.preserve_source_inbounds",
+                                     note="The source's HTTP and SOCKS inbounds run in the core next to the transparent listener."))
+            else:
+                report.append(_entry(key, "unsupported", note="Needs a boolean and an xray source."))
+        elif key == "expected_exit_ip":
+            trace = device.get("public_probe_url")
+            audit = {"expected_exit_ip": value, "trace_url": trace}
+            try:
+                validate_v2(dict(draft_base, audit=audit))
+            except (ValueError, TypeError):
+                report.append(_entry(key, "unsupported",
+                                     note="Needs a global IPv4 address and an HTTPS public_probe_url that returns ip=."))
+            else:
+                draft["audit"] = audit
+                report.append(_entry(key, "mapped", "audit.expected_exit_ip",
+                                     note="Audited through public_probe_url by the report-only tproxy-audit service."))
+        elif key == "native_public_udp_baseline":
+            if value == PINNED_NATIVE_UDP:
+                report.append(_entry(key, "equivalent",
+                                     note="The public audit does not probe native container namespaces, so there is no "
+                                          "native UDP requirement to relax."))
+            else:
+                report.append(_entry(key, "unsupported", note="Only the pinned not-required baseline has a v2 equivalent."))
+        elif key == "policy_update_file":
+            if isinstance(device.get("source_config"), str) and isinstance(value, str):
+                draft["policy_update_file"] = POLICY_UPDATE_PATH
+                report.append(_entry(key, "mapped", "policy_update_file",
+                                     note="Uses " + POLICY_UPDATE_PATH + "; the legacy path belongs to the legacy "
+                                          "deployment. Write records with tproxy maintenance."))
+            else:
+                report.append(_entry(key, "unsupported", note="Policy maintenance needs an xray source."))
         elif key in LAYOUT:
             report.append(_entry(key, "layout", note=LAYOUT[key]))
         elif key in INFORMATIONAL:

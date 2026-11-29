@@ -174,12 +174,13 @@ class DivertOwnership(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertTrue(base)
 
-    def test_live_activation_accepts_relay_and_split_but_not_fake(self):
-        self.assertEqual(worker.supported(self.device)["dns"]["mode"], "relay")
-        split = dict(minimal_device(), dns=dict(resolver("split")))
-        self.assertEqual(worker.supported(split)["dns"]["mode"], "split")
+    def test_live_activation_accepts_every_dns_mode_but_not_gateway(self):
+        # FakeDNS is live now that the core runs as capture.exclude_uid, which the diversion exempts.
+        for mode in ("relay", "split", "fake"):
+            device = self.device if mode == "relay" else dict(minimal_device(), dns=dict(resolver(mode)))
+            self.assertEqual(worker.supported(device)["dns"]["mode"], mode)
         with self.assertRaisesRegex(Error, "offline rendering only"):
-            worker.supported(dict(minimal_device(), dns=dict(resolver())))
+            worker.supported(dict(minimal_device(), gateway={"destinations": [{"address": "10.44.0.1", "port": 443}]}))
 
     def test_trial_units_include_dns_only_when_configured(self):
         system = worker.System(self.rt)

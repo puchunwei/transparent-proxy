@@ -1,4 +1,4 @@
-"""Systemd-only workers and Linux operations for the public direct backend."""
+"""Systemd-only workers and Linux operations for v2 trials (direct or xray backend)."""
 import contextlib
 import fcntl
 import hashlib
@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import sys
 import time
 from pathlib import Path
@@ -15,7 +16,6 @@ if __name__ == "__main__" and not __package__:
 
 from core.config import GATE_MARKS, direct_source, validate_v2
 from core.state import Trial
-from tproxy import health
 from tproxy.config import DEFAULTS, Error, safe_executable, safe_file
 from tproxy.runtime import Runtime, atomic, number, owns
 
@@ -24,18 +24,28 @@ GATE_SETTINGS = Path("/etc/transparent-proxy/settings.json")
 STATE = Path("/var/lib/transparent-proxy")
 WORKER = "/usr/local/lib/transparent-proxy/core/worker.py"
 SERVICE, BACKEND, DNS_SERVICE = "tproxy.service", "tproxy-core.service", "tproxy-dns.service"
+AUDIT_SERVICE = "tproxy-audit.service"
+ASSETS = "/usr/local/share/xray"
+# The core keeps only what transparent and explicit listeners need.
+CORE_CAPS = "net_admin,net_raw,net_bind_service"
 DIVERT = "tproxy_divert"
 
 
 def supported(device):
     device = validate_v2(device)
-    if device["backend"] != "direct" or "gateway" in device:
-        raise Error("Live activation requires the local direct IPv4 profile, optionally with host DNS")
-    # The core runs as root, so its own lookups for a recovered FakeDNS name would be
-    # diverted back to itself. FakeDNS goes live once the core runs as capture.exclude_uid.
-    if device.get("dns", {}).get("mode") == "fake":
-        raise Error("FakeDNS is available for offline rendering only")
+    if "gateway" in device:
+        raise Error("Gateway destinations are available for offline rendering only")
     return device
+
+
+def core_command(rt, executable):
+    """Run the core as capture.exclude_uid/exclude_gid, which the DNS diversion exempts."""
+    capture = rt.device["capture"]
+    caps = "-all," + ",".join("+" + cap for cap in CORE_CAPS.split(","))
+    argv = ["/usr/bin/setpriv", "--reuid=" + str(capture["exclude_uid"]), "--regid=" + str(capture["exclude_gid"]),
+            "--clear-groups", "--inh-caps=" + caps, "--ambient-caps=" + caps, "--bounding-set=" + caps,
+            "--no-new-privs", executable, "run", "-config", "stdin:"]
+    return argv, {"PATH": "/usr/bin:/bin", "LANG": "C", "XRAY_LOCATION_ASSET": ASSETS}
 
 
 class Capture(Runtime):
@@ -51,13 +61,41 @@ class Capture(Runtime):
                       local_checks=list(checks.get("local", [])), public_checks=list(checks.get("public", [])))
         super().__init__(values, DEVICE)
 
+    def source_bytes(self):
+        # The source holds node credentials: root-owned, private and never a symlink.
+        path = Path(self.device["source_config"])
+        safe_file(path, private=True)
+        return path.read_bytes()
+
+    def source(self):
+        return json.loads(self.source_bytes()) if self.device["backend"] == "xray" else direct_source()
+
     def signatures(self):
         safe_file(self.path, private=True)
-        return {"device": hashlib.sha256(self.path.read_bytes()).hexdigest()}
+        result = {"device": hashlib.sha256(self.path.read_bytes()).hexdigest()}
+        if self.device["backend"] == "xray":
+            result["source"] = hashlib.sha256(self.source_bytes()).hexdigest()
+        return result
+
+    def drift(self):
+        """None while the approved configuration runs; a transaction name during maintenance."""
+        from core import policy
+        current, approved = self.signatures(), json.loads(self.meta.read_text())["signatures"]
+        if current == approved:
+            return None
+        if current["device"] == approved["device"] and "policy_update_file" in self.device:
+            record = policy.read(self.device["policy_update_file"], current["source"])
+            if record is not None:
+                return record["transaction"]
+        raise Error("Source or device configuration changed; capture will be removed")
+
+    def resolved_exclusions(self):
+        hosts = self.device.get("exclusions", {}).get("hosts", [])
+        return sorted({row[4][0] for host in hosts for row in socket.getaddrinfo(host, None, socket.AF_INET)})
 
     def render(self, scope="all", uid=None, token="validation"):
         from platforms.linux.render_nft import render_capture, render_v2
-        text = render_capture(self.device, owner=token)
+        text = render_capture(self.device, owner=token, resolved=self.resolved_exclusions())
         if "dns" in self.device:
             text += render_v2(self.device, owner=token)
         return text
@@ -106,12 +144,17 @@ class Capture(Runtime):
         output = {flag: self.cmd("ss", "-H", flag, "sport", "=", ":" + str(port)).stdout for flag in ("-lnt", "-lnu")}
         return all(f"127.0.0.1:{port} " in text for text in output.values())
 
-    def prepare_direct(self):
+    def prepare_backend(self):
         from platforms.linux.controller import render_config
         if supported(json.loads(self.path.read_bytes())) != self.device:
             raise Error("Configuration changed since trial authorization")
-        atomic(self.state / "runtime.json", render_config(direct_source(), self.device))
-        atomic(self.meta, {"signatures": self.signatures()})
+        signatures = self.signatures()
+        atomic(self.state / "runtime.json", render_config(self.source(), self.device))
+        if self.signatures() != signatures:
+            raise Error("Configuration changed while rendering")
+        atomic(self.meta, {"signatures": signatures})
+
+    prepare_direct = prepare_backend
 
 
 class System:
@@ -137,9 +180,13 @@ class System:
             raise Error("Capture marks differ from the egress gate")
         from core.installation import verify_install
         verify_install()
-        for unit in (SERVICE, BACKEND, DNS_SERVICE):
+        for unit in (SERVICE, BACKEND, DNS_SERVICE, AUDIT_SERVICE):
             if self.info(unit).get("ActiveState") != "inactive":
                 raise Error("An existing service occupies the trial scope")
+        if rt_device_source(device):
+            self.rt.source()
+        if not Path("/usr/bin/setpriv").is_file():
+            raise Error("setpriv is required to run the core with reduced privileges")
         backend_binary()
         if not Path("/run/systemd/system").is_dir() or os.readlink("/proc/self/ns/net") != os.readlink("/proc/1/ns/net"):
             raise Error("System manager and host network namespace required")
@@ -154,7 +201,8 @@ class System:
                 mask = number(rule.get("fwmask", "0xffffffff"))
                 if any(mark & mask == number(rule["fwmark"]) & mask for mark in marks):
                     raise Error("An existing policy rule uses an overlapping mark")
-        ports = [rt.c["listen_port"]] + ([device["dns"]["port"]] if "dns" in device else [])
+        ports = ([rt.c["listen_port"]] + ([device["dns"]["port"]] if "dns" in device else [])
+                 + ([device["listeners"]["socks"]["port"]] if "socks" in device.get("listeners", {}) else []))
         for port in ports:
             if rt.cmd("ss", "-H", "-lntu", "sport", "=", ":" + str(port)).stdout.strip():
                 raise Error("Capture port occupied")
@@ -166,12 +214,15 @@ class System:
         self.rt.cmd("systemctl", "is-active", "--quiet", unit + ".timer")
 
     def units(self):
-        return (SERVICE, BACKEND) + ((DNS_SERVICE,) if "dns" in self.rt.device else ())
+        return ((SERVICE, BACKEND) + ((DNS_SERVICE,) if "dns" in self.rt.device else ())
+                + ((AUDIT_SERVICE,) if "audit" in self.rt.device else ()))
 
     def start(self):
         self.rt.cmd("systemctl", "start", SERVICE, timeout=50)
         if "dns" in self.rt.device:
             self.rt.cmd("systemctl", "start", DNS_SERVICE, timeout=20)
+        if "audit" in self.rt.device:
+            self.rt.cmd("systemctl", "start", AUDIT_SERVICE, timeout=20)
 
     def capture(self):
         if self.info(SERVICE).get("ActiveState") != "active" or self.info(BACKEND).get("ActiveState") != "active":
@@ -180,7 +231,7 @@ class System:
         return status["transaction"] if status["capture_active"] else None
 
     def abandoned(self):
-        states = {self.info(unit).get("ActiveState") for unit in (SERVICE, BACKEND, DNS_SERVICE)}
+        states = {self.info(unit).get("ActiveState") for unit in (SERVICE, BACKEND, DNS_SERVICE, AUDIT_SERVICE)}
         if not states <= {"inactive", "failed"}:
             return False
         with self.rt.lock():
@@ -191,7 +242,7 @@ class System:
         return True
 
     def stop(self):
-        units = (DNS_SERVICE, SERVICE, BACKEND)
+        units = (AUDIT_SERVICE, DNS_SERVICE, SERVICE, BACKEND)
         for unit in units:
             self.info(unit)
         self.rt.cmd("systemctl", "stop", *units, timeout=70)
@@ -282,6 +333,23 @@ def dns_lease(rt):
         time.sleep(dns.LEASE_INTERVAL_SECONDS)
 
 
+def rt_device_source(device):
+    return device["backend"] == "xray"
+
+
+def audit_loop(rt):
+    from core import audit
+    previous = None
+    while True:
+        current = audit.sample(rt.device["audit"], rt.bin["curl"])
+        atomic(rt.state / "audit.json", current)
+        line = audit.report(previous, current)
+        if line:
+            print(line, flush=True)
+        previous = current
+        time.sleep(audit.AUDIT_INTERVAL)
+
+
 def dns_health(gate, ledger):
     from core import dns
     record = ledger.read() if ledger.path.exists() else None
@@ -326,10 +394,13 @@ def run_worker(action):
                           "capture_active": bool(sample["capture_active"] and sample["transaction"] == record["capture"])}))
     elif action == "backend":
         with rt.lock():
-            rt.prepare_direct()
-        executable = backend_binary()
-        os.execve(executable, [executable, "run", "-config", str(rt.state / "runtime.json")],
-                  {"PATH": "/usr/bin:/bin", "LANG": "C"})
+            rt.prepare_backend()
+        argv, env = core_command(rt, backend_binary())
+        # The runtime file stays root-only; the reduced-privilege core reads it from stdin.
+        descriptor = os.open(rt.state / "runtime.json", os.O_RDONLY | os.O_NOFOLLOW)
+        os.dup2(descriptor, 0)
+        os.close(descriptor)
+        os.execve(argv[0], argv, env)
     elif action == "run":
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
@@ -344,7 +415,10 @@ def run_worker(action):
             time.sleep(.1)
         else:
             raise Error("Backend listeners do not match service identity")
-        health.supervise(rt)
+        from core.supervise import supervise
+        supervise(rt)
+    elif action == "audit" and "audit" in rt.device:
+        audit_loop(rt)
     elif action == "dns" and "dns" in rt.device:
         if not record["capture"] and record["phase"] != "trial":
             raise Error("Capture has not been verified")

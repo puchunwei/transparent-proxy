@@ -1,0 +1,11 @@
+[Unit]
+Description=Transparent proxy egress audit (report only)
+After=tproxy.service
+PartOf=tproxy.service
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 -B /usr/local/lib/transparent-proxy/core/worker.py audit
+Restart=on-failure
+RestartSec=10s
+UMask=0077

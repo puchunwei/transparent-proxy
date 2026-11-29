@@ -274,7 +274,7 @@ class ManifestContract(unittest.TestCase):
         self.assertCountEqual([Path(name).name for name in inst.FILES.values() if name.endswith(".service")],
                               ["tproxy.service", "tproxy-core.service", "tproxy-observe.service",
                                "tproxy-gate.service", "tproxy-bootstrap.service", "tproxy-dns.service",
-                               "tproxy-dns-health.service"])
+                               "tproxy-dns-health.service", "tproxy-audit.service"])
 
     def directory_names(self):
         return {p.relative_to(self.prefix).as_posix() for p in self.prefix.rglob("*") if p.is_dir()}

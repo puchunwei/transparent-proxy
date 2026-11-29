@@ -13,10 +13,21 @@ else:
 PLAIN_RETIRED_NATIVE = policy_dns.RETIRED_NATIVE
 
 
-def render_capture(device, owner="preview"):
+BUILTIN_EXCLUDED = ("0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+                    "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4")
+
+
+def render_capture(device, owner="preview", resolved=()):
+    """resolved: IPv4 addresses of exclusions.hosts, looked up just before activation."""
+    import ipaddress
     from core.config import validate_v2
 
-    capture = validate_v2(device)["capture"]
+    device = validate_v2(device)
+    capture = device["capture"]
+    extra = list(device.get("exclusions", {}).get("networks", []))
+    for address in resolved:
+        extra.append(str(ipaddress.IPv4Address(address)) + "/32")
+    excluded = ", ".join(dict.fromkeys(BUILTIN_EXCLUDED + tuple(extra)))
     if not isinstance(owner, str) or not re.fullmatch("[a-zA-Z0-9_]{1,64}", owner):
         raise ValueError("Invalid nft ownership marker")
     scope = f'meta skuid != {capture["canary_uid"]} return' if capture["scope"] == "canary" else ""
@@ -29,7 +40,7 @@ def render_capture(device, owner="preview"):
         meta mark != 0 return
         ct direction reply return
         fib daddr type local return
-        ip daddr {{ 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 }} return
+        ip daddr {{ {excluded} }} return
         ct status dnat return
         ct state invalid,untracked return
         meta l4proto {{ tcp, udp }} th dport 53 return

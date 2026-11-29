@@ -17,11 +17,11 @@ from core.migrate import STATUSES, migrate_v1
 LEGACY = {
     "asset_dir": "/opt/xray/share", "base_dir": "/opt/tproxy/runtime", "state_dir": "/opt/tproxy/state",
     "owner_user": "operator", "xray_binary": "/opt/xray/bin/xray", "source_config": "/etc/xray/config.json",
-    "bypass_hosts": ["management.example.test"], "expected_exit_ip": "203.0.113.20",
+    "bypass_hosts": ["Management.Example.Test"], "expected_exit_ip": "88.1.2.3",
     "expected_hostname": "workstation.example.test", "health_urls": {"gateway": "http://127.0.0.1:9000/health"},
     "managed_dns": {"fake_pool": "198.19.0.0/16", "legacy_compat": False, "local_domains": ["domain:example.test"],
                     "plain": True, "port": 29753, "search_suffixes": ["example.test"], "source": "192.0.2.53"},
-    "native_public_udp_baseline": {"reason": "synthetic", "required": False, "status": "unavailable"},
+    "native_public_udp_baseline": {"reason": "platform-native-baseline", "required": False, "status": "unavailable"},
     "policy_dns": {"bootstrap_domains": ["domain:localhost"], "internal_servers": ["10.23.0.53"],
                    "public_server": "1.1.1.1"},
     "policy_update_file": "/opt/tproxy/policy-update.json", "preserve_source_inbounds": True,
@@ -73,20 +73,40 @@ class MigrationTests(unittest.TestCase):
             "local_domains": ["domain:example.test"], "bootstrap_domains": ["domain:localhost"],
             "sources": ["192.0.2.53"], "lease_probes": [], "health_probes": [],
             "fake_pool": "198.19.0.0/16", "search_suffixes": ["example.test"]})
-        self.assertNotIn("management.example.test", json.dumps(draft))
+        self.assertEqual(draft["exclusions"], {"networks": [], "hosts": ["management.example.test"]})
+        self.assertEqual(draft["listeners"], {"preserve_source_inbounds": True})
+        self.assertEqual(draft["audit"], {"expected_exit_ip": "88.1.2.3", "trace_url": "https://example.com/trace"})
+        self.assertEqual(draft["policy_update_file"], "/etc/transparent-proxy/policy-update.json")
 
-    def test_deferred_keys_name_the_capability_area_they_need(self):
+    def test_every_legacy_key_now_has_a_v2_home(self):
         report = statuses(migrate_v1(LEGACY))
-        expected = {"expected_exit_ip": "audit",
-                    "native_public_udp_baseline": "audit", "policy_update_file": "policy-maintenance",
-                    "bypass_hosts": "capture-exclusions", "socks_port": "explicit-listeners",
-                    "socks_address": "explicit-listeners", "preserve_source_inbounds": "explicit-listeners"}
-        for key, area in expected.items():
+        self.assertFalse([k for k, e in report.items() if e["status"] in ("deferred", "unsupported", "unknown")])
+        expected = {"bypass_hosts": ("mapped", "exclusions.hosts"), "expected_exit_ip": ("mapped", "audit.expected_exit_ip"),
+                    "native_public_udp_baseline": ("equivalent", None), "policy_update_file": ("mapped", "policy_update_file"),
+                    "preserve_source_inbounds": ("mapped", "listeners.preserve_source_inbounds"),
+                    "socks_address": ("equivalent", None), "socks_port": ("equivalent", None)}
+        for key, wanted in expected.items():
             with self.subTest(key=key):
-                self.assertEqual((report[key]["status"], report[key]["area"]), ("deferred", area))
+                self.assertEqual((report[key]["status"], report[key]["target"]), wanted)
         for key in ("base_dir", "state_dir", "owner_user", "xray_binary", "asset_dir"):
             self.assertEqual(report[key]["status"], "layout")
         self.assertEqual(report["proxy_label"]["status"], "informational")
+
+    def test_values_without_a_v2_equivalent_are_unsupported(self):
+        variants = {"expected_exit_ip": dict(LEGACY, expected_exit_ip="203.0.113.20"),
+                    "native_public_udp_baseline": dict(LEGACY, native_public_udp_baseline={"required": True}),
+                    "bypass_hosts": dict(LEGACY, bypass_hosts=["bad host"]),
+                    "socks_address": dict(LEGACY, socks_address="88.1.2.3"),
+                    "preserve_source_inbounds": {k: v for k, v in dict(LEGACY, preserve_source_inbounds=True).items()
+                                                 if k != "source_config"},
+                    "policy_update_file": {k: v for k, v in LEGACY.items() if k != "source_config"}}
+        for key, device in variants.items():
+            with self.subTest(key=key):
+                result = migrate_v1(device)
+                self.assertEqual(statuses(result)[key]["status"], "unsupported")
+                self.assertEqual(validate_v2(result["device"]), result["device"])
+        socks = migrate_v1(dict(LEGACY, socks_address="10.20.0.1"))
+        self.assertEqual(socks["device"]["listeners"]["socks"], {"address": "10.20.0.1", "port": 10808})
 
     def test_unified_plain_dns_maps_jointly_and_other_forms_are_unsupported(self):
         report = statuses(migrate_v1(LEGACY))

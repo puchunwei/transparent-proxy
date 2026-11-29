@@ -1,7 +1,8 @@
 [Unit]
 Description=Transparent proxy capture
 After=network-online.target tproxy-core.service
-BindsTo=tproxy-core.service
+# Wants, not BindsTo: an approved maintenance window restarts the core while capture stays.
+Wants=tproxy-core.service
 
 [Service]
 Type=notify

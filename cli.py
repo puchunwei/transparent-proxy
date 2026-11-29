@@ -56,23 +56,55 @@ def write_new(path, data):
     return path
 
 
+def maintenance(path, allowed, seconds):
+    """Authorize one bounded switch of the xray source; the record is root-owned and private."""
+    import tempfile
+    from core import policy
+    if os.geteuid() != 0 or path != Path("/") / DEFAULT_DEVICE:
+        raise ValueError("Maintenance requires root and the installed configuration")
+    device = validate_v2(json.loads(path.read_bytes()))
+    if "policy_update_file" not in device:
+        raise ValueError("The device has no policy_update_file")
+    current = hashlib.sha256(Path(device["source_config"]).read_bytes()).hexdigest()
+    if not re.fullmatch("[0-9a-f]{64}", allowed):
+        raise ValueError("Expected a SHA-256 digest")
+    record = policy.record(current, allowed, seconds)
+    target = Path(device["policy_update_file"])
+    fd, temporary = tempfile.mkstemp(dir=target.parent, prefix=".tproxy-maintenance-")
+    try:
+        with os.fdopen(fd, "w") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            json.dump(record, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, target)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+    return {"transaction": record["transaction"], "deadline": record["deadline"], "source_hashes": record["source_hashes"]}
+
+
 def parser():
     common = SafeParser(add_help=False)
     common.add_argument("--config", type=Path, default=argparse.SUPPRESS)
     common.add_argument("--prefix", type=Path, default=argparse.SUPPRESS)
     result = SafeParser(prog="tproxy", parents=[common])
     commands = result.add_subparsers(dest="action", required=True)
-    for name in ("doctor", "init", "render", "migrate-config", "up", "commit", "off", "uninstall"):
+    for name in ("doctor", "init", "render", "migrate-config", "maintenance", "up", "commit", "off", "uninstall"):
         command = commands.add_parser(name, parents=[common])
         if name == "doctor":
             command.add_argument("--dependencies-only", action="store_true")
         elif name == "init":
             command.add_argument("--backend", choices=("direct",), default="direct")
             command.add_argument("--gate", action="store_true", help="Initialize host gate settings for this prefix")
+            command.add_argument("--from", dest="device_from", type=Path, metavar="V2_DEVICE",
+                                 help="Register a prepared v2 device instead of the minimal one")
         elif name == "render":
             command.add_argument("--source", type=Path)
             command.add_argument("--format", choices=("both", "backend", "nft"), default="both")
             command.add_argument("--diff", type=Path, metavar="RENDERED_FILE")
+        elif name == "maintenance":
+            command.add_argument("--allow", required=True, metavar="SOURCE_SHA256")
+            command.add_argument("--seconds", type=int, default=120)
         elif name == "migrate-config":
             command.add_argument("--from", dest="legacy_device", type=Path, required=True, metavar="V1_DEVICE")
             command.add_argument("--write", type=Path, metavar="NEW_V2_DEVICE")
@@ -113,7 +145,11 @@ def main(argv=None):
         if args.action == "init":
             if path.is_symlink() or path.parent.resolve() != path.parent.absolute():
                 raise ValueError("Unsafe config path")
-            content = (canonical(minimal_device()) + "\n").encode("utf-8")
+            device = minimal_device()
+            if args.device_from is not None:
+                device = json.loads(args.device_from.read_bytes())
+                validate_v2(device)
+            content = (canonical(device) + "\n").encode("utf-8")
             if args.gate and path != prefix / DEFAULT_DEVICE:
                 raise ValueError("Gate initialization requires the prefix device configuration")
             if path == prefix / DEFAULT_DEVICE and (args.gate or (prefix / "var/lib/transparent-proxy/install-manifest.json").exists()):
@@ -136,6 +172,8 @@ def main(argv=None):
             actual = hashlib.sha256(content.encode()).hexdigest()
             print(canonical({"identical": actual == expected, "reference_sha256": expected, "rendered_sha256": actual}))
             return int(actual != expected)
+        elif args.action == "maintenance":
+            info = maintenance(path, args.allow, args.seconds)
         elif args.action == "migrate-config":
             from core.migrate import migrate_v1
             info = migrate_v1(json.loads(args.legacy_device.read_bytes()))
@@ -150,7 +188,7 @@ def main(argv=None):
                     render(json.loads(path.read_bytes()))
             if prefix == Path("/"):
                 info["dependencies"] = {name: bool(shutil.which(name, path="/usr/local/bin:/usr/bin:/usr/sbin:/bin:/sbin"))
-                                        for name in ("systemctl", "systemd-run", "ip", "nft", "ss", "xray")}
+                                        for name in ("systemctl", "systemd-run", "ip", "nft", "ss", "xray", "setpriv")}
             info["ok"] = sys.platform == "linux" and all(info.get("dependencies", {}).values())
             print(canonical(info))
             return int(not info["ok"])

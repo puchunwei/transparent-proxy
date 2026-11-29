@@ -2,7 +2,7 @@
 
 This checkout targets Linux IPv4. The macOS implementation is planned.
 
-On 2026-11-29 with Python 3.11.13, the public suites passed 251 base and adapter tests, 27 compatibility tests and 90 public review tests (368 total, zero skips, exit code 0 per run) under umask `0002` and `0022`, and again with the private wordlist under `0002`. After the temporary-prefix install, initialization, ordinary uninstall and purge, the prefix contained 0 files, 0 symbolic links and 0 directories. The installed CLI ran `migrate-config`.
+On 2026-11-29 with Python 3.11.13, the public suites passed 251 base and adapter tests, 27 compatibility tests and 107 public review tests (385 total, zero skips, exit code 0 per run) under umask `0002` and `0022`, and again with the private wordlist under `0002`. After the temporary-prefix install, initialization, ordinary uninstall and purge, the prefix contained 0 files, 0 symbolic links and 0 directories. The installed CLI ran `migrate-config`.
 
 | Check | Evidence and scope |
 | --- | --- |
@@ -12,7 +12,7 @@ On 2026-11-29 with Python 3.11.13, the public suites passed 251 base and adapter
 | Installer | Temporary-prefix installation, invocation of the installed CLI, idempotency, integrity checks, ordinary uninstall and registered configuration purge. |
 | Transaction | Local tests simulate the service manager and kernel. They check timer arming, capture identity, expiry, commit, off and rollback after an error. |
 | Private v1 parity | Passed on 2026-11-29 in the operator's private environment for this checkout: source, backend and nft hashes and the structural assertions matched the reference. |
-| Real-kernel v2 capture | Passed on 2026-11-29 in unprivileged namespaces on Linux 5.10, nftables 1.0.4, iproute2 6.2.0 and Xray 26.4.25 for the default and a custom identifier set: TCP and UDP capture, original UDP peer, private destinations untouched, lease expiry and renewal, exact cleanup. Split host DNS with `drop` and `direct` fallback: real lease checks, diversion of system DNS to the core, local names answered, unleased behavior and DNS table removal. Host policy rules, routes, links and nft tables were unchanged. |
+| Real-kernel v2 capture | Passed on 2026-11-29 in unprivileged namespaces on Linux 5.10, nftables 1.0.4, iproute2 6.2.0 and Xray 26.4.25 for the default and a custom identifier set: TCP and UDP capture, original UDP peer, private destinations untouched, lease expiry and renewal, exact cleanup. Split host DNS with `drop` and `direct` fallback: real lease checks, diversion of system DNS to the core, local names answered, unleased behavior and DNS table removal. In a mapped user namespace: the core as `exclude_uid`/`exclude_gid` with `CAP_NET_ADMIN`, `CAP_NET_RAW` and `CAP_NET_BIND_SERVICE` only, FakeDNS end to end, host-name exclusion, the xray backend through a SOCKS proxy outbound and a preserved SOCKS inbound. Host policy rules, routes, links, nft tables, mounts and `/etc/resolv.conf` were unchanged. Host policy rules, routes, links and nft tables were unchanged. |
 | Ubuntu 22.04/24.04 and packet path | Pending on a disposable IPv4 VM with systemd, Xray and console access. Verify systemd ordering, connectivity during trial, timer delivery and restoration after off. |
 
 Use [Testing](../TESTING.md) to reproduce the local checks. The [VM procedure](quickstart.md) describes the independent live test. An authorized VM tester should record the distribution, kernel, systemd and Xray versions, prior rules, routes, test traffic and final inventories.

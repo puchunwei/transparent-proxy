@@ -24,10 +24,21 @@ The minimal v2 document is `{"schema_version":2,"backend":"direct"}`. Create it 
 | `checks.local` | Up to 8 distinct HTTP(S) URLs on `localhost` or a loopback address, without credentials, query or fragment. Repeated local failures withdraw capture |
 | `checks.public` | Up to 4 distinct HTTP(S) URLs without credentials, query or fragment. Failures are logged and never withdraw capture |
 | `expect.hostname` | Host name that must match the machine before `tproxy up` starts a trial. Cleanup and `tproxy off` ignore it |
+| `exclusions.networks`, `exclusions.hosts` | Up to 64 canonical IPv4 CIDRs and 32 host names left uncaptured in addition to the built-in private and special ranges. Host names are resolved to IPv4 just before activation; a failed lookup refuses activation and leaves the network unchanged |
+| `listeners.socks` | Optional private SOCKS listener (`address` in 10/8, 100.64/10, 169.254/16, 172.16/12 or 192.168/16, and a distinct `port`) served by the core |
+| `listeners.preserve_source_inbounds` | `xray` backend only. Keeps the source configuration's HTTP and SOCKS inbounds in the core next to the transparent listener |
+| `audit.expected_exit_ip`, `audit.trace_url` | Global IPv4 address that captured traffic should leave from, and an HTTPS URL returning an `ip=ADDRESS` line. The report-only `tproxy-audit` service checks it every minute |
+| `policy_update_file` | `xray` backend only. Absolute path of a root-owned `0600` maintenance record written by `tproxy maintenance` |
 
-Split and fake modes reference `geoip:private` and need the Xray geo assets. `tproxy up` accepts `relay` and `split`; `fake` is available for offline rendering only, because the core runs as root and its own lookups for a recovered name would be diverted back to it. The validator rejects unknown fields and fields that the selected DNS mode does not use. The defaults and complete synthetic inputs are available in the repository. [Defaults](core/config.py) · [Direct](examples/device.v2.minimal.json) · [Host DNS](examples/device.v2.host-dns.json) · [Gateway](examples/device.v2.gateway.json)
+Split and fake modes reference `geoip:private` and need the Xray geo assets. The core runs as `capture.exclude_uid`/`capture.exclude_gid` with only `CAP_NET_ADMIN`, `CAP_NET_RAW` and `CAP_NET_BIND_SERVICE`, reading its configuration from standard input so the rendered file stays root-only. The DNS diversion exempts that identity, so the core's own lookups for a recovered FakeDNS name reach the real resolver. Choose IDs that no other process uses. The validator rejects unknown fields and fields that the selected DNS mode does not use. The defaults and complete synthetic inputs are available in the repository. [Defaults](core/config.py) · [Direct](examples/device.v2.minimal.json) · [Host DNS](examples/device.v2.host-dns.json) · [Gateway](examples/device.v2.gateway.json)
 
 The default marks, listener ports and policy routing identifiers match the legacy deployment on purpose, so its components can be replaced one at a time. The trial preflight refuses to start while any of those resources is still in use. The bundled egress gate accepts traffic carrying `capture.mark`, `capture.bypass_mark` and `capture.tproxy_mark` only at their defaults; when `/etc/transparent-proxy/settings.json` exists, `tproxy up` refuses other values for these three marks.
+
+## Backend sources and maintenance
+
+With `backend: xray`, `source_config` names the operator's Xray configuration. It must be a root-owned `0600` file; it holds node credentials and never enters the repository. The trial renders the runtime from it, adds the transparent listener and marks every outbound. A changed source or device withdraws capture.
+
+To switch the source without losing capture, set `policy_update_file`, run `tproxy maintenance --allow NEW_SOURCE_SHA256 --seconds 120`, replace the source and restart `tproxy-core.service` within the window. During the window capture stays and the lease keeps renewing while the core restarts; the egress gate keeps blocking native traffic. After it expires, the restarted core must be running the new source or capture is withdrawn.
 
 ## Inputs and outputs
 
@@ -35,4 +46,4 @@ The default marks, listener ports and policy routing identifiers match the legac
 
 `render --diff FILE` compares the exact output bytes of the selected format to a saved render, prints hashes and returns zero on equality. Save both sides in the same format and keep file permissions private for renders using external sources. Live commands require the installed configuration and root prefix. [Migration](docs/migration.md)
 
-`migrate-config --from V1_DEVICE` prints a v2 draft and a report that classifies every legacy key. It writes nothing unless `--write NEW_FILE` names a file that does not exist yet; the new file uses mode `0600` and symlinked targets or parent directories are refused.
+`init --from V2_DEVICE` registers a prepared and validated v2 device instead of the minimal one. `migrate-config --from V1_DEVICE` prints a v2 draft and a report that classifies every legacy key. It writes nothing unless `--write NEW_FILE` names a file that does not exist yet; the new file uses mode `0600` and symlinked targets or parent directories are refused.

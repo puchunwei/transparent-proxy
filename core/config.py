@@ -39,6 +39,8 @@ DNS_FAKE_FIELDS = DNS_SPLIT_FIELDS | {"fake_pool", "search_suffixes"}
 SELECTOR = re.compile(r"(?:domain|full):[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?\Z")
 LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 FAKE_RANGE = ipaddress.IPv4Network("198.18.0.0/15")
+# Same scope as the legacy private SOCKS listener.
+LISTENER_PRIVATE = tuple(ipaddress.IPv4Network(n) for n in ("10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16"))
 
 
 def minimal_device():
@@ -194,7 +196,8 @@ def resolver_list(values):
 
 
 def validate_v2(device):
-    fields(device, {"schema_version", "backend", "source_config", "capture", "dns", "gateway", "checks", "expect"},
+    fields(device, {"schema_version", "backend", "source_config", "capture", "dns", "gateway", "checks", "expect",
+                    "exclusions", "listeners", "audit", "policy_update_file"},
            {"schema_version", "backend"})
     if type(device["schema_version"]) is not int or device["schema_version"] != 2:
         raise ValueError("Unsupported device schema version")
@@ -265,4 +268,60 @@ def validate_v2(device):
         if not isinstance(expect["hostname"], str) or not HOSTNAME.match(expect["hostname"]):
             raise ValueError("Invalid expected hostname")
         normalized["expect"] = {"hostname": expect["hostname"]}
+    if "exclusions" in device:
+        normalized["exclusions"] = exclusions_section(device["exclusions"])
+    if "listeners" in device:
+        listeners = device["listeners"]
+        fields(listeners, {"preserve_source_inbounds", "socks"})
+        preserve = listeners.get("preserve_source_inbounds", False)
+        if type(preserve) is not bool or preserve and device["backend"] != "xray":
+            raise ValueError("Preserving source inbounds requires the xray backend")
+        normalized["listeners"] = {"preserve_source_inbounds": preserve}
+        if "socks" in listeners:
+            socks = listeners["socks"]
+            fields(socks, {"address", "port"}, {"address", "port"})
+            address = ipaddress.IPv4Address(socks["address"]) if isinstance(socks["address"], str) else None
+            if address is None or not any(address in network for network in LISTENER_PRIVATE):
+                raise ValueError("The private SOCKS listener needs a private IPv4 address")
+            normalized["listeners"]["socks"] = {"address": str(address), "port": number(socks["port"], 1, 65535)}
+            ports.append(socks["port"])
+            if len(ports) != len(set(ports)):
+                raise ValueError("Listener ports must be distinct")
+    if "audit" in device:
+        audit = device["audit"]
+        fields(audit, {"expected_exit_ip", "trace_url"}, {"expected_exit_ip", "trace_url"})
+        exit_ip = ipaddress.IPv4Address(audit["expected_exit_ip"]) if isinstance(audit["expected_exit_ip"], str) else None
+        if exit_ip is None or not exit_ip.is_global:
+            raise ValueError("The expected exit address must be a global IPv4 address")
+        url = check_urls([audit["trace_url"]], "public")[0]
+        if urlsplit(url).scheme != "https":
+            raise ValueError("The audit trace URL must use HTTPS")
+        normalized["audit"] = {"expected_exit_ip": str(exit_ip), "trace_url": url}
+    if "policy_update_file" in device:
+        path = device["policy_update_file"]
+        if device["backend"] != "xray":
+            raise ValueError("Policy maintenance applies to the xray backend")
+        if (not isinstance(path, str) or not path.startswith("/") or "\x00" in path
+                or ".." in PurePosixPath(path).parts or path == "/"):
+            raise ValueError("The policy maintenance file needs an absolute path")
+        normalized["policy_update_file"] = path
     return normalized
+
+
+def exclusions_section(value):
+    fields(value, {"networks", "hosts"})
+    networks = value.get("networks", [])
+    if not isinstance(networks, list) or len(networks) > 64:
+        raise ValueError("Configure at most 64 excluded networks")
+    canonical = []
+    for network in networks:
+        parsed = ipaddress.IPv4Network(network) if isinstance(network, str) else None
+        if parsed is None or str(parsed) != network:
+            raise ValueError("Excluded networks must be canonical IPv4 CIDRs")
+        canonical.append(network)
+    hosts = value.get("hosts", [])
+    if not isinstance(hosts, list) or len(hosts) > 32:
+        raise ValueError("Configure at most 32 excluded hosts")
+    if len(set(canonical)) != len(canonical) or len(set(hosts)) != len(hosts):
+        raise ValueError("Duplicate exclusion")
+    return {"networks": canonical, "hosts": [domain_name(host) for host in hosts]}
