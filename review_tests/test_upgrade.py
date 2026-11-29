@@ -257,6 +257,9 @@ class UpgradeContract(Fixture):
         self.assertFalse((self.state / "upgrades").exists())
         _, first = self.stage()
         self.assertEqual(oct((first / "plan.json").stat().st_mode & 0o777), "0o600")
+        # The service runs the staged copy of this manager, whatever the target release contains.
+        self.assertEqual((first / "manager" / inst.LIB / "core/upgrade.py").read_bytes(),
+                         (self.old_source / "core/upgrade.py").read_bytes())
         self.assertEqual(oct((self.state / "upgrades").stat().st_mode & 0o777), "0o700")
         with self.assertRaisesRegex(upgrade.Refused, "has not finished"):
             self.stage(marker="# release 3\n")

@@ -28,6 +28,7 @@ list. Some container hosts redirect traffic for other public ranges, including t
 benchmark and documentation ranges, even from nested network namespaces.
 """
 import argparse
+import contextlib
 import ctypes
 import json
 import os
@@ -48,6 +49,8 @@ CLIENT, CLIENT_PRIVATE = "11.0.0.1/24", "10.99.0.1/24"
 TCP_PORT, UDP_PORT = 18080, 18081
 # The synthetic internal resolver answers every A query with this address.
 RESOLVER_ANSWER = "10.99.0.77"
+# A container network behind the test host, masqueraded like a Docker bridge.
+BRIDGE, CONTAINER = "172.31.0.1/24", "172.31.0.2/24"
 # Names the resolver maps to the captured service: the FakeDNS target and an excluded host.
 SERVICE_NAMES = ("web.example.com", "excluded.example.test")
 PROXY_PORT = 1080
@@ -64,8 +67,8 @@ def fail(message):
     raise SystemExit(3)
 
 
-def run(*argv, check=True):
-    result = subprocess.run(argv, capture_output=True, text=True, timeout=10)
+def run(*argv, check=True, data=None):
+    result = subprocess.run(argv, input=data, capture_output=True, text=True, timeout=10)
     if check and result.returncode:
         raise RuntimeError(f"{Path(argv[0]).name} {' '.join(argv[1:3])} failed: {result.stderr.strip()[:200]}")
     return result.stdout
@@ -589,6 +592,73 @@ def port_query(uid, gid, port):
     return result.stdout.strip() or "timeout"
 
 
+def dns_query_kind(port):
+    """One DNS query from a fixed source port to the synthetic resolver; the kind of answer."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("0.0.0.0", port))
+        s.settimeout(3)
+        question = b"".join(bytes([len(x)]) + x for x in b"reuse.example.test".split(b".")) + b"\0\0\1\0\1"
+        s.sendto(b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + question, (PRIVATE, 53))
+        answer = s.recv(512)
+        return "answer" if struct.unpack("!H", answer[6:8])[0] else "rcode%d" % (answer[3] & 15)
+    except socket.timeout:
+        return "timeout"
+    finally:
+        s.close()
+
+
+def container(parent_netns):
+    """Nested namespace acting as a bridged container: query from the ports read on stdin."""
+    if os.readlink("/proc/self/ns/net") == parent_netns:
+        fail("container must run in its own network namespace")
+    deadline = time.monotonic() + 10
+    while "vd" not in [link["ifname"] for link in json.loads(run(IP, "-j", "link", "show"))]:
+        if time.monotonic() > deadline:
+            fail("container veth did not arrive")
+        time.sleep(.05)
+    run(IP, "addr", "add", CONTAINER, "dev", "vd")
+    run(IP, "link", "set", "vd", "up")
+    run(IP, "link", "set", "lo", "up")
+    run(IP, "route", "add", "default", "via", BRIDGE.split("/")[0])
+    print("ready", flush=True)
+    for line in sys.stdin:
+        print(dns_query_kind(int(line)), flush=True)
+
+
+@contextlib.contextmanager
+def bridged_container():
+    """A container namespace behind source NAT to the host address (masquerade picks ports the same way);
+    yields a function that queries from a given port in it."""
+    own = os.readlink("/proc/self/ns/net")
+    child = subprocess.Popen(["/usr/bin/unshare", "--net", sys.executable, "-I", "-B", __file__, "--container-for", own],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, preexec_fn=die_with_parent)
+    try:
+        run(IP, "link", "add", "vc", "type", "veth", "peer", "name", "vd")
+        run(IP, "link", "set", "vd", "netns", str(child.pid))
+        run(IP, "addr", "add", BRIDGE, "dev", "vc")
+        run(IP, "link", "set", "vc", "up")
+        Path("/proc/sys/net/ipv4/ip_forward").write_text("1")
+        run(NFT, "-f", "-", data="table ip test_bridge { chain post { type nat hook postrouting priority srcnat; "
+                                 f'ip saddr {CONTAINER.replace(".2/", ".0/")} oifname "va" '
+                                 f'snat to {CLIENT_PRIVATE.split("/")[0]}; }}; }}\n')
+        if child.stdout.readline().strip() != "ready":
+            raise AssertionError("container namespace did not start")
+
+        def query(port):
+            child.stdin.write(f"{port}\n")
+            child.stdin.flush()
+            return child.stdout.readline().strip()
+        yield query
+    finally:
+        child.terminate()
+        child.wait(5)
+        run(NFT, "delete", "table", "ip", "test_bridge", check=False)
+        run(IP, "link", "del", "vc", check=False)
+        Path("/proc/sys/net/ipv4/ip_forward").write_text("0")
+
+
 def reuse_profile(xray_binary, assets):
     """A port the exempt core used for a resolver lookup must not let the next socket bypass the core."""
     from core import dns, worker
@@ -612,6 +682,13 @@ def reuse_profile(xray_binary, assets):
         report(label, "core identity reaches the resolver directly", core_side == "answer", core_side)
         reused = port_query(1000, 1000, 47002)
         report(label, "ordinary user on the same port still reaches the core", reused != "answer", reused)
+        # Container DNS is forwarded natively and masqueraded to the host address. Its reply on a
+        # port the core has just used must still reach the container.
+        with bridged_container() as query:
+            core_side = port_query(capture["exclude_uid"], capture["exclude_gid"], 47003)
+            report(label, "core identity reaches the resolver again", core_side == "answer", core_side)
+            bridged = query(47003)
+            report(label, "masqueraded container on the core's port gets its answer", bridged == "answer", bridged)
         rt.cleanup()
         clean_namespace(label + ": namespace clean")
     finally:
@@ -656,6 +733,7 @@ def main():
     parser.add_argument("--xray")
     parser.add_argument("--assets", help="Xray geo asset directory; enables the host DNS checks")
     parser.add_argument("--serve-for")
+    parser.add_argument("--container-for", help=argparse.SUPPRESS)
     parser.add_argument("--proxy-xray", help=argparse.SUPPRESS)
     parser.add_argument("--launch-mapped", action="store_true",
                         help="Run with sudo: create a user namespace mapping IDs 0-65535 to host 100000-165535, "
@@ -664,6 +742,9 @@ def main():
     args = parser.parse_args()
     if args.serve_for:
         serve(args.serve_for, args.proxy_xray)
+        return
+    if args.container_for:
+        container(args.container_for)
         return
     if args.launch_mapped:
         launch_mapped()

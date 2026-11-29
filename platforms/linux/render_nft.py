@@ -64,10 +64,8 @@ def render_capture(device, owner="preview", resolved=()):
 '''
 
 
-# Conntrack zone for the core's own resolver lookups; zone 0 holds all other traffic.
+# Conntrack zone for the original direction of the core's own resolver lookups.
 DNS_CORE_ZONE = 2
-# How long a core resolver socket is remembered for its replies (longer than UDP and DNS timeouts).
-CORE_SOCKET_SECONDS = 180
 
 
 def render_v2(device, owner="preview"):
@@ -79,7 +77,7 @@ def render_v2(device, owner="preview"):
     capture, dns, gateway = device["capture"], device.get("dns"), device.get("gateway")
     if not dns and not gateway:
         return ""
-    sets, premark, divert, guard, zone_out, zone_in = [], [], [], [], [], []
+    sets, premark, divert, guard, zone = [], [], [], [], []
     exclusions = [
         f'meta skuid {capture["exclude_uid"]} meta skgid {capture["exclude_gid"]} return',
         f'meta skuid {capture["exclude_gid"]} return',
@@ -99,18 +97,16 @@ def render_v2(device, owner="preview"):
             guard.append('ip daddr @authorized_resolvers meta l4proto { tcp, udp } th dport 53 drop')
         # The core's own resolver lookups are exempt from diversion and leave an undiverted
         # conntrack entry. NAT is decided only for an entry's first packet, so another socket
-        # that later reuses the same source port would inherit it and bypass the core. Keep
-        # the core's lookups, and only the replies to the core's own sockets, in a separate zone.
+        # that later reuses the same source port would inherit it and bypass the core. Only the
+        # original direction of the core's lookups moves to its own zone: a later socket on the
+        # same port gets a new, diverted entry, while replies, and the reply tuple that source NAT
+        # (for example Docker masquerade) checks before reusing a port, stay in the default zone.
         resolver = 'ip daddr @authorized_resolvers meta l4proto { tcp, udp } th dport 53'
-        record = f'update @core_resolver_sockets {{ ip saddr . th sport }} ct zone set {DNS_CORE_ZONE}'
-        sets.append('set core_resolver_sockets { type ipv4_addr . inet_service; flags dynamic,timeout; '
-                    f'timeout {CORE_SOCKET_SECONDS}s; }}')
-        zone_out += [
-            f'meta skuid {capture["exclude_uid"]} meta skgid {capture["exclude_gid"]} {resolver} {record}',
-            f'meta skuid {capture["exclude_gid"]} {resolver} {record}',
+        zone += [
+            f'meta skuid {capture["exclude_uid"]} meta skgid {capture["exclude_gid"]} {resolver} '
+            f'ct original zone set {DNS_CORE_ZONE}',
+            f'meta skuid {capture["exclude_gid"]} {resolver} ct original zone set {DNS_CORE_ZONE}',
         ]
-        zone_in.append('ip saddr @authorized_resolvers meta l4proto { tcp, udp } th sport 53 '
-                       f'ip daddr . th dport @core_resolver_sockets ct zone set {DNS_CORE_ZONE}')
     if gateway:
         endpoints = ', '.join(f'{e["address"]} . {e["port"]}' for e in gateway["destinations"])
         sets.append('set gateway_endpoints { type ipv4_addr . inet_service; elements = { ' + endpoints + ' }; }')
@@ -120,14 +116,10 @@ def render_v2(device, owner="preview"):
     def lines(rows):
         return '\n        '.join(rows)
     zones = ''
-    if zone_out:
-        zones = f'''chain core_zone_out {{
+    if zone:
+        zones = f'''chain core_zone {{
         type filter hook output priority raw; policy accept;
-        {lines(zone_out)}
-    }}
-    chain core_zone_in {{
-        type filter hook prerouting priority raw; policy accept;
-        {lines(zone_in)}
+        {lines(zone)}
     }}
     '''
     return f'''table ip tproxy_divert {{

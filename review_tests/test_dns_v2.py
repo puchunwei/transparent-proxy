@@ -145,16 +145,13 @@ class ResolverSchema(unittest.TestCase):
         # The exempt core's undiverted lookup must not leave a zone-0 entry another socket can reuse.
         text = render_nft.render_v2(dict(resolver_device(), capture={"exclude_uid": 1860, "exclude_gid": 1861}))
         resolver = "ip daddr @authorized_resolvers meta l4proto { tcp, udp } th dport 53"
-        record = "update @core_resolver_sockets { ip saddr . th sport } ct zone set 2"
         self.assertIn("type filter hook output priority raw;", text)
-        self.assertIn(f"meta skuid 1860 meta skgid 1861 {resolver} {record}", text)
-        self.assertIn(f"meta skuid 1861 {resolver} {record}", text)
-        # Only replies addressed to a remembered core socket join the zone; diverted replies stay in zone 0.
-        self.assertIn("type filter hook prerouting priority raw;", text)
-        self.assertIn("ip saddr @authorized_resolvers meta l4proto { tcp, udp } th sport 53 "
-                      "ip daddr . th dport @core_resolver_sockets ct zone set 2", text)
-        self.assertIn("set core_resolver_sockets { type ipv4_addr . inet_service; flags dynamic,timeout; timeout 180s; }",
-                      text)
+        self.assertIn(f"meta skuid 1860 meta skgid 1861 {resolver} ct original zone set 2", text)
+        self.assertIn(f"meta skuid 1861 {resolver} ct original zone set 2", text)
+        # Replies keep the default zone: a zone set on the reply path once caught masqueraded
+        # container replies that arrived on a port the core had used.
+        self.assertNotIn("prerouting priority raw", text)
+        self.assertEqual(text.count("zone set"), 2)
         gateway_only = dict(minimal_device(), gateway={"destinations": [{"address": "10.23.0.20", "port": 443}]})
         self.assertNotIn("ct zone set", render_nft.render_v2(gateway_only))
 

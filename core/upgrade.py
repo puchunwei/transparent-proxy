@@ -574,6 +574,8 @@ def prepare(host, prefix="/", source=inst.SOURCE, state=STATE, check=None, check
         old_modes = {name: record["mode"] for name, record in old_records.items() if name != inst.LINK}
         write_tree(directory / "release", sources, modes)
         write_tree(directory / "backup", old_contents, old_modes)
+        # The service runs this manager, not the target's: an older target may not contain one.
+        write_tree(directory / "manager", *checkout_release(inst.SOURCE))
         (smoke or smoke_test)(directory / "release" / inst.LIB)
         save(directory / "plan.json", plan)
         return plan, directory
@@ -594,7 +596,7 @@ def smoke_test(library, device=Path("/etc/transparent-proxy/device.json")):
 
 def launch(directory):
     unit = "tproxy-upgrade-" + directory.name
-    script = directory / "release" / inst.LIB / "core/upgrade.py"
+    script = directory / "manager" / inst.LIB / "core/upgrade.py"
     subprocess.run(["/usr/bin/systemd-run", "--quiet", "--collect", "--unit=" + unit,
                     "--property=TimeoutStopSec=600", "--description=Transparent proxy in-place upgrade",
                     PYTHON, "-I", "-B", str(script), "run", directory.name],
@@ -687,6 +689,10 @@ def main(argv=None):
     except KeyboardInterrupt:
         print("The upgrade continues in " + unit + "; check it with upgrade.sh --status", file=sys.stderr)
         return 130
+    if value["state"] == "interrupted" and status(directory)["state"] == "staged":
+        # The service exited before it took the lock: nothing was changed.
+        value = Journal(directory, plan, lambda *a, **k: None).finish(
+            "refused", error="Upgrade service exited before starting; see journalctl -u " + unit)
     release = value.get("new_release") if value["state"] == "upgraded" else value.get("old_release")
     print(json.dumps({"result": value["state"], "installed_release": release}, sort_keys=True))
     return 0 if value["state"] == "upgraded" else 1
