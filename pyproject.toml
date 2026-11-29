@@ -1,6 +1,6 @@
 [project]
 name = "transparent-proxy"
-version = "0.2.1"
+version = "0.2.2"
 description = "Offline rendering and timed Linux IPv4 transparent proxy trials"
 readme = "README.md"
 requires-python = ">=3.10"
