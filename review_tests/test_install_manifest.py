@@ -295,7 +295,7 @@ class ManifestContract(unittest.TestCase):
                               ["tproxy.service", "tproxy-core.service", "tproxy-observe.service",
                                "tproxy-gate.service", "tproxy-bootstrap.service", "tproxy-dns.service",
                                "tproxy-dns-health.service", "tproxy-audit.service", "tproxy-network.service",
-                               "tproxy-boot.service"])
+                               "tproxy-boot.service", "tproxy-logs.service"])
         self.assertIn("systemd/docker.service.d/50-tproxy-gate.conf", inst.FILES.values())
 
     def directory_names(self):

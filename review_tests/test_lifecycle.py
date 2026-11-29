@@ -172,6 +172,29 @@ class Ops:
 
 
 class StartupLedger(Scratch):
+    def test_container_reboot_same_kernel_requires_new_identity_and_abandoned_scope(self):
+        boot = "873baab2-83de-4cbf-9213-5ce99c56c138"
+        identity = dict(boot_id=boot, pid1_starttime="1", pid1_namespace="pid:[10]", network_namespace="net:[20]")
+        def ledger(ops, start):
+            return state.Trial(self.root, ops, boot, clock=lambda: 100.0,
+                               runtime_identity=dict(identity, pid1_starttime=start))
+        initial = ledger(Ops(), "1").startup(minimal_device())
+        self.assertEqual(initial["runtime_identity"], identity)
+        with self.assertRaisesRegex(Error, "already exists"):
+            ledger(Ops(), "1").startup(minimal_device())
+        with self.assertRaisesRegex(Error, "Resources remain"):
+            ledger(Ops(abandoned=False), "2").startup(minimal_device())
+        self.assertFalse(ledger(Ops(), "2").current(initial))
+        ops = Ops()
+        new = ledger(ops, "2").startup(minimal_device())
+        self.assertEqual(ops.events, ["abandoned", "preflight", "start"])
+        self.assertEqual(new["runtime_identity"]["pid1_starttime"], "2")
+        # A legacy record has no way to distinguish a restart in the same kernel.
+        del new["runtime_identity"]
+        state.atomic(ledger(ops, "2").path, new)
+        with self.assertRaisesRegex(Error, "already exists"):
+            ledger(Ops(), "3").startup(minimal_device())
+
     def ledger(self, ops, boot="boot-a"):
         return state.Trial(self.root, ops, boot, clock=lambda: 100.0)
 

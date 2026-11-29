@@ -19,7 +19,9 @@ core/lifecycle.py
 core/migrate.py
 core/observe/events.py
 core/observe/integration_events.py
+core/observe/service.py
 core/observe/test_events.py
+core/observe/test_service.py
 core/policy.py
 core/state.py
 core/supervise.py
@@ -95,6 +97,7 @@ systemd/tproxy-dns-health.service
 systemd/tproxy-dns-health.timer
 systemd/tproxy-dns.service
 systemd/tproxy-gate.service
+systemd/tproxy-logs.service
 systemd/tproxy-network.service
 systemd/tproxy-observe.service
 systemd/tproxy.service

@@ -26,6 +26,7 @@ STATE = Path("/var/lib/transparent-proxy")
 WORKER = "/usr/local/lib/transparent-proxy/core/worker.py"
 SERVICE, BACKEND, DNS_SERVICE = "tproxy.service", "tproxy-core.service", "tproxy-dns.service"
 AUDIT_SERVICE = "tproxy-audit.service"
+LOG_SERVICE = "tproxy-logs.service"
 BOOT_SERVICE, GATE_SERVICE, NETWORK_SERVICE = "tproxy-boot.service", "tproxy-gate.service", "tproxy-network.service"
 ASSETS = "/usr/local/share/xray"
 # The core keeps only what transparent and explicit listeners need.
@@ -55,7 +56,9 @@ class Capture(Runtime):
         self.device = supported(device)
         capture = self.device["capture"]
         checks = self.device.get("checks", {})
+        expect = self.device.get("expect", {})
         values = dict(DEFAULTS, state_dir=str(STATE), listen_port=capture["tproxy_port"],
+                      allow_container=expect.get("allow_container", False) and expect["hostname"] == os.uname().nodename,
                       capture_mark=int(capture["mark"], 16), bypass_mark=int(capture["bypass_mark"], 16),
                       nft_table="tproxy_capture", route_table=capture["route_table"],
                       rule_priority=capture["rule_priority"],
@@ -182,7 +185,7 @@ class System:
             raise Error("Capture marks differ from the egress gate")
         from core.installation import verify_install
         verify_install()
-        for unit in (SERVICE, BACKEND, DNS_SERVICE, AUDIT_SERVICE):
+        for unit in (SERVICE, BACKEND, DNS_SERVICE, AUDIT_SERVICE, LOG_SERVICE):
             if self.info(unit).get("ActiveState") != "inactive":
                 raise Error("An existing service occupies the trial scope")
         if rt_device_source(device):
@@ -217,7 +220,8 @@ class System:
 
     def units(self):
         return ((SERVICE, BACKEND) + ((DNS_SERVICE,) if "dns" in self.rt.device else ())
-                + ((AUDIT_SERVICE,) if "audit" in self.rt.device else ()))
+                + ((AUDIT_SERVICE,) if "audit" in self.rt.device else ())
+                + ((LOG_SERVICE,) if self.rt.device.get("logging", {}).get("enabled") else ()))
 
     def start(self):
         self.rt.cmd("systemctl", "start", SERVICE, timeout=50)
@@ -225,6 +229,8 @@ class System:
             self.rt.cmd("systemctl", "start", DNS_SERVICE, timeout=20)
         if "audit" in self.rt.device:
             self.rt.cmd("systemctl", "start", AUDIT_SERVICE, timeout=20)
+        if self.rt.device.get("logging", {}).get("enabled"):
+            self.rt.cmd("systemctl", "start", LOG_SERVICE, timeout=25)
 
     def capture(self):
         if self.info(SERVICE).get("ActiveState") != "active" or self.info(BACKEND).get("ActiveState") != "active":
@@ -233,7 +239,7 @@ class System:
         return status["transaction"] if status["capture_active"] else None
 
     def abandoned(self):
-        states = {self.info(unit).get("ActiveState") for unit in (SERVICE, BACKEND, DNS_SERVICE, AUDIT_SERVICE)}
+        states = {self.info(unit).get("ActiveState") for unit in (SERVICE, BACKEND, DNS_SERVICE, AUDIT_SERVICE, LOG_SERVICE)}
         if not states <= {"inactive", "failed"}:
             return False
         with self.rt.lock():
@@ -244,7 +250,7 @@ class System:
         return True
 
     def stop(self):
-        units = (AUDIT_SERVICE, DNS_SERVICE, SERVICE, BACKEND)
+        units = (LOG_SERVICE, AUDIT_SERVICE, DNS_SERVICE, SERVICE, BACKEND)
         for unit in units:
             self.info(unit)
         self.rt.cmd("systemctl", "stop", *units, timeout=70)
@@ -289,7 +295,7 @@ def operate(action, path=DEVICE, seconds=None, transaction=None):
         raise Error("Installed scope required")
     gate = context()
     with operator_lock(gate):
-        ledger = Trial(gate.state, None, gate.identity["boot_id"])
+        ledger = Trial.live(gate.state, None, gate.identity["boot_id"])
         if action in ("up", "boot"):
             safe_file(path, private=True)
             device = supported(json.loads(path.read_bytes()))
@@ -309,7 +315,7 @@ def operate(action, path=DEVICE, seconds=None, transaction=None):
         if action == "enable":
             safe_file(path, private=True)
             installed = path.read_bytes()
-            if not enable_allowed(record, gate.identity["boot_id"], installed, ledger.ops):
+            if not record or not ledger.current(record) or not enable_allowed(record, gate.identity["boot_id"], installed, ledger.ops):
                 raise Error("Enable durable capture from a committed trial of the installed device")
             lifecycle.record_enable(installed)
             gate.cmd("systemctl", "enable", BOOT_SERVICE, GATE_SERVICE, NETWORK_SERVICE)
@@ -385,7 +391,7 @@ def audit_loop(rt):
 def dns_health(gate, ledger):
     from core import dns
     record = ledger.read() if ledger.path.exists() else None
-    if not record or record["boot"] != gate.identity["boot_id"] or "dns" not in record["device"]:
+    if not record or not ledger.current(record) or "dns" not in record["device"]:
         return
     rt = Capture(record["device"])
     warnings = dns.health_warnings(rt.device["dns"], rt.status().get("dns_capture", False))
@@ -415,13 +421,13 @@ def run_worker(action):
         print(json.dumps(operate("boot")), flush=True)
         return
     gate = context(read_only=True) if action in ("observe", "dns-health") else context()
-    ledger = Trial(gate.state, None, gate.identity["boot_id"])
+    ledger = Trial.live(gate.state, None, gate.identity["boot_id"])
     if action == "dns-health":
         return dns_health(gate, ledger)
     if action == "observe":
         safe_file(ledger.path, private=True)
     record = ledger.read()
-    if not record or record["boot"] != gate.identity["boot_id"]:
+    if not record or not ledger.current(record):
         raise Error("No current boot authorization")
     rt = Capture(record["device"])
     if action == "cleanup":

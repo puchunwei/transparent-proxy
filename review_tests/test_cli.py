@@ -152,12 +152,12 @@ class WorkerContract(unittest.TestCase):
         with patch.object(worker, "context", return_value=gate) as context, \
                 patch.object(worker, "Trial") as trial, patch.object(worker, "Capture", return_value=rt), \
                 patch.object(worker, "safe_file"), contextlib.redirect_stdout(output):
-            trial.return_value.read.return_value = record
+            trial.live.return_value.read.return_value = record
             worker.run_worker("observe")
         context.assert_called_once_with(read_only=True)
         self.assertEqual(json.loads(output.getvalue()), {
             "phase": "committed", "capture_active": True, "policy_present": True, "table_present": True})
-        self.assertEqual(trial.return_value.read.call_count, 2)
+        self.assertEqual(trial.live.return_value.read.call_count, 2)
         self.assertEqual([c[0] for c in rt.method_calls], ["status"])
 
     def test_revocation_during_observation_suppresses_the_sample(self):
@@ -166,7 +166,7 @@ class WorkerContract(unittest.TestCase):
         with patch.object(worker, "context", return_value=gate), patch.object(worker, "Trial") as trial, \
                 patch.object(worker, "safe_file"), patch.object(worker, "Capture"), \
                 contextlib.redirect_stdout(io.StringIO()) as output:
-            trial.return_value.read.side_effect = [record, None]
+            trial.live.return_value.read.side_effect = [record, None]
             with self.assertRaises(state.Error):
                 worker.run_worker("observe")
             self.assertEqual(output.getvalue(), "")
@@ -217,12 +217,15 @@ class WorkerContract(unittest.TestCase):
             root = Path(tmp)
             device = root / "device.json"
             device.write_text('{"schema_version":2,"backend":"direct"}')
-            gate = SimpleNamespace(state=root, identity={"boot_id": "synthetic"},
+            boot = "873baab2-83de-4cbf-9213-5ce99c56c138"
+            identity = dict(boot_id=boot, pid1_starttime="1", pid1_namespace="pid:[11]", network_namespace="net:[12]")
+            gate = SimpleNamespace(state=root, identity={"boot_id": boot},
                                    lock=lambda role: contextlib.nullcontext())
             ops = Mock()
             ops.capture.return_value = "b" * 32
             with patch.object(worker, "context", return_value=gate), patch.object(worker, "safe_file"), \
                     patch.object(worker, "DEVICE", device), patch.object(worker, "Capture"), \
+                    patch.object(worker.lifecycle.guard()[1], "runtime_identity", return_value=identity), \
                     patch.object(worker, "System", return_value=ops), \
                     patch.object(cli, "DEFAULT_DEVICE", device):
                 def invoke(*args):

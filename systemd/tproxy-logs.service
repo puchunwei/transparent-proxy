@@ -1,0 +1,15 @@
+[Unit]
+Description=Transparent proxy traffic event logging
+After=tproxy.service
+PartOf=tproxy.service
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/bin/python3 -B /usr/local/lib/transparent-proxy/core/observe/service.py
+Restart=on-failure
+RestartSec=3
+TimeoutStartSec=20
+TimeoutStopSec=20
+KillMode=mixed
+UMask=0077

@@ -197,13 +197,19 @@ def resolver_list(values):
 
 def validate_v2(device):
     fields(device, {"schema_version", "backend", "source_config", "capture", "dns", "gateway", "checks", "expect",
-                    "exclusions", "listeners", "audit", "policy_update_file"},
+                    "exclusions", "listeners", "audit", "policy_update_file", "logging"},
            {"schema_version", "backend"})
     if type(device["schema_version"]) is not int or device["schema_version"] != 2:
         raise ValueError("Unsupported device schema version")
     if device["backend"] not in ("direct", "xray"):
         raise ValueError("Unsupported backend")
     normalized = {"schema_version": 2, "backend": device["backend"]}
+    if "logging" in device:
+        logging = device["logging"]
+        fields(logging, {"enabled"}, {"enabled"})
+        if type(logging["enabled"]) is not bool:
+            raise ValueError("Logging enabled must be a boolean")
+        normalized["logging"] = {"enabled": logging["enabled"]}
     if device["backend"] == "xray":
         path = device.get("source_config")
         if (not isinstance(path, str) or not path.startswith("/") or "\x00" in path
@@ -264,10 +270,14 @@ def validate_v2(device):
         normalized["checks"] = {kind: check_urls(checks.get(kind, []), kind) for kind in CHECK_LIMITS}
     if "expect" in device:
         expect = device["expect"]
-        fields(expect, {"hostname"}, {"hostname"})
+        fields(expect, {"hostname", "allow_container"}, {"hostname"})
         if not isinstance(expect["hostname"], str) or not HOSTNAME.match(expect["hostname"]):
             raise ValueError("Invalid expected hostname")
         normalized["expect"] = {"hostname": expect["hostname"]}
+        if "allow_container" in expect:
+            if type(expect["allow_container"]) is not bool:
+                raise ValueError("Container acknowledgement must be a boolean")
+            normalized["expect"]["allow_container"] = expect["allow_container"]
     if "exclusions" in device:
         normalized["exclusions"] = exclusions_section(device["exclusions"])
     if "listeners" in device:

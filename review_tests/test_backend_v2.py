@@ -33,6 +33,24 @@ def xray_device(**extra):
 
 
 class Schema(unittest.TestCase):
+    def test_container_permission_requires_a_hostname_and_a_boolean(self):
+        for expect in ({"allow_container": True}, {"hostname": "workbench", "allow_container": 1},
+                       {"hostname": "workbench", "allow_container": "true"}):
+            with self.subTest(expect=expect), self.assertRaises(ValueError):
+                validate_v2(dict(minimal_device(), expect=expect))
+
+    def test_container_permission_only_applies_on_the_named_host(self):
+        with patch.object(worker.os, "uname") as uname, patch.object(worker.Runtime, "__init__", return_value=None) as init:
+            uname.return_value.nodename = "workbench"
+            for expect, allowed in (({}, False), ({"hostname": "workbench"}, False),
+                                    ({"hostname": "workbench", "allow_container": False}, False),
+                                    ({"hostname": "other", "allow_container": True}, False),
+                                    ({"hostname": "workbench", "allow_container": True}, True)):
+                device = dict(minimal_device(), expect=expect) if expect else minimal_device()
+                with self.subTest(expect=expect):
+                    worker.Capture(validate_v2(device))
+                    self.assertIs(init.call_args.args[0]["allow_container"], allowed)
+
     def test_new_sections_and_their_limits(self):
         device = validate_v2(xray_device(
             exclusions={"networks": ["203.0.113.0/24"], "hosts": ["mgmt.example.test"]},

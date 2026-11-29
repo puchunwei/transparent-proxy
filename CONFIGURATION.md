@@ -24,6 +24,8 @@ The minimal v2 document is `{"schema_version":2,"backend":"direct"}`. Create it 
 | `checks.local` | Up to 8 distinct HTTP(S) URLs on `localhost` or a loopback address, without credentials, query or fragment. Repeated local failures withdraw capture |
 | `checks.public` | Up to 4 distinct HTTP(S) URLs without credentials, query or fragment. Failures are logged and never withdraw capture |
 | `expect.hostname` | Host name that must match the machine before `tproxy up` starts a trial. Cleanup and `tproxy off` ignore it |
+| `expect.allow_container` | Defaults to `false`. Set to `true` only for a named container whose network namespace is dedicated to the deployment. Requires a matching `expect.hostname`. |
+| `logging.enabled` | Defaults to `false`. Set to `true` to start host firewall verdict sampling and core error categorization with capture. Each scope retains up to 14 days or 32 MiB of metadata. |
 | `exclusions.networks`, `exclusions.hosts` | Up to 64 canonical IPv4 CIDRs and 32 host names left uncaptured in addition to the built-in private and special ranges. Host names are resolved to IPv4 just before activation; a failed lookup refuses activation and leaves the network unchanged |
 | `listeners.socks` | Optional private SOCKS listener (`address` in 10/8, 100.64/10, 169.254/16, 172.16/12 or 192.168/16, and a distinct `port`) served by the core |
 | `listeners.preserve_source_inbounds` | `xray` backend only. Keeps the source configuration's HTTP and SOCKS inbounds in the core next to the transparent listener |

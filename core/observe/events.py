@@ -75,7 +75,7 @@ class TraceParser:
                                     and original.get('destination_port') == 18443))
 
 
-def proxy_failure(row):
+def proxy_failure(row, unit='transparent-proxy-xray.service'):
     text = row.get('MESSAGE', '')
     if not isinstance(text, str): return None
     patterns = [('refused', r'connection refused'), ('timeout', r'timeout|timed out'),
@@ -86,7 +86,7 @@ def proxy_failure(row):
     if category is None: return None
     # This is a proxy error, NOT evidence that our firewall rejected a packet.
     return dict(kind='proxy_error', scope='proxy', category=category,
-                unit='transparent-proxy-xray.service', destination=None)
+                unit=unit, destination=None)
 
 
 class Store:
