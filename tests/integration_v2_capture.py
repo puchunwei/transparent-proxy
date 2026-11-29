@@ -535,6 +535,45 @@ def fake_profile(xray_binary, assets):
         finish(rt, core, log, work)
 
 
+def denied_host(table):
+    rows = json.loads(run(NFT, "-j", "list", "counter", "inet", table, "denied_host"))["nftables"]
+    return next(row["counter"]["packets"] for row in rows if "counter" in row)
+
+
+def egress_lock_checks(label):
+    """The bundled egress gate in front of a running capture: marked core traffic passes, the rest drops."""
+    guard = str(ROOT / "platforms" / "linux" / "guard")
+    if guard not in sys.path:
+        sys.path.insert(0, guard)
+    import host_lock
+    host_lock.apply({"proxy_ips": [PRIVATE], "proxy_port": PROXY_PORT})
+    try:
+        before = denied_host(host_lock.TABLE)
+        observed = tcp_peer(SERVICE)
+        report(label, "egress lock admits the core's proxy traffic", observed == SERVICE, observed)
+        observed = socks_peer(10808)
+        report(label, "egress lock admits the explicit inbound's proxy traffic", observed == SERVICE, observed)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as datagram:
+            datagram.setsockopt(socket.SOL_SOCKET, 36, 0x7777)  # SO_MARK: skips capture, unknown to the lock
+            try:
+                datagram.sendto(b"x", ("1.1.1.3", 9))
+            except PermissionError:
+                pass  # netfilter drop of a locally generated packet surfaces as EPERM
+        dropped = denied_host(host_lock.TABLE) - before
+        report(label, "egress lock drops native traffic that bypasses capture", dropped >= 1, {"dropped": dropped})
+        # Reapplying replaces the table in one transaction, as when the public gate takes over.
+        host_lock.apply({"proxy_ips": [PRIVATE], "proxy_port": PROXY_PORT})
+        report(label, "egress lock reapplied atomically", tables_named(host_lock.TABLE) == 1,
+               {"tables": tables_named(host_lock.TABLE)})
+    finally:
+        run(NFT, "delete", "table", "inet", host_lock.TABLE, check=False)
+
+
+def tables_named(name):
+    return sum(1 for row in json.loads(run(NFT, "-j", "list", "tables"))["nftables"]
+               if row.get("table", {}).get("name") == name)
+
+
 def xray_profile(xray_binary):
     label = "xray backend"
     work = Path("/tmp/xray-source")
@@ -558,6 +597,7 @@ def xray_profile(xray_binary):
         observed = socks_peer(10808)
         report(label, "preserved SOCKS inbound uses the same proxy", observed == SERVICE, observed)
         report(label, "private destination untouched", tcp_path(PRIVATE) == "direct", tcp_path(PRIVATE))
+        egress_lock_checks(label)
         rt.cleanup()
         report(label, "after cleanup", tcp_peer(SERVICE) == CLIENT.split("/")[0], "direct")
         clean_namespace(label + ": namespace clean")

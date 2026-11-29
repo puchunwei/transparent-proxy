@@ -24,7 +24,7 @@ GATE_SETTINGS = "etc/transparent-proxy/settings.json"
 GATE_DEFAULT = {"host_lock": {"proxy_ips": [], "proxy_port": 0}}
 PRODUCT = "transparent-proxy"
 MODULES = (
-    "cli.py", "core/__init__.py", "core/config.py", "core/audit.py", "core/dns.py", "core/migrate.py", "core/policy.py", "core/state.py",
+    "cli.py", "core/__init__.py", "core/config.py", "core/audit.py", "core/dns.py", "core/lifecycle.py", "core/migrate.py", "core/policy.py", "core/state.py",
     "core/supervise.py", "core/worker.py", "core/installation.py", "platforms/__init__.py",
     "platforms/linux/__init__.py", "platforms/linux/controller.py",
     "platforms/linux/render_nft.py", "platforms/linux/policy_dns.py",
@@ -38,15 +38,19 @@ MODULES = (
 )
 UNITS = ("tproxy.service", "tproxy-core.service", "tproxy-observe.service",
          "tproxy-gate.service", "tproxy-bootstrap.service", "tproxy-dns.service",
-         "tproxy-dns-health.service", "tproxy-dns-health.timer", "tproxy-audit.service")
+         "tproxy-dns-health.service", "tproxy-dns-health.timer", "tproxy-audit.service",
+         "tproxy-network.service", "tproxy-boot.service")
 LEGACY_UNITS = (
     "transparent-proxy.service", "transparent-proxy-xray.service", "transparent-proxy-dns.service",
     "transparent-proxy-dns-health.service", "transparent-proxy-dns-health.timer",
     "transparent-proxy-gate.service", "transparent-proxy-audit.service",
     "transparent-proxy-logs.service", "transparent-proxy-observe.service",
+    "docker.service.d/90-transparent-proxy-gate.conf",
 )
+# Orders Docker after the egress gate; a site that needs a hard dependency adds its own Requires drop-in.
+DROPINS = ("docker.service.d/50-tproxy-gate.conf",)
 FILES = {**{f"{LIB}/{m}": m for m in MODULES},
-         **{f"etc/systemd/system/{u}": f"systemd/{u}" for u in UNITS}}
+         **{f"etc/systemd/system/{u}": f"systemd/{u}" for u in UNITS + DROPINS}}
 
 
 class InstallationError(ValueError):
@@ -59,7 +63,8 @@ def _present(path):
 
 def _directory(path):
     info = path.lstat()
-    if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.geteuid()) or
+    # The filesystem root may carry a container's mapped owner; it must still not be writable by others.
+    if (not stat.S_ISDIR(info.st_mode) or (info.st_uid not in (0, os.geteuid()) and path != Path("/")) or
             info.st_mode & 0o022):
         raise InstallationError("Unsafe installation directory")
 
@@ -87,7 +92,7 @@ def _lock(prefix):
         raise InstallationError("Prefix must be an existing absolute directory without symlinks")
     for ancestor in reversed(prefix.parents):
         info = ancestor.lstat()
-        if (info.st_uid not in (0, os.geteuid()) or
+        if ((info.st_uid not in (0, os.geteuid()) and ancestor != Path("/")) or
                 (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX)):
             raise InstallationError("Unsafe installation prefix ancestor")
     _directory(prefix)
@@ -360,6 +365,14 @@ def _inactive(root):
                 raise InstallationError("Operator transaction in progress") from error
         if any(_present(state / n) for n in ("trial-authorization.json", "ownership.json")):
             raise InstallationError("Run tproxy off and verify ownership before uninstalling")
+        lifecycle = root / "etc/transparent-proxy/lifecycle.json"
+        if _present(lifecycle):
+            try:
+                durable = json.loads(_regular(lifecycle, owned=False)[0]).get("enabled") is not False
+            except (ValueError, AttributeError):
+                durable = True
+            if durable:
+                raise InstallationError("Durable capture is enabled; run tproxy disable before uninstalling")
         if root == Path("/"):
             _require_units_stopped()
         yield

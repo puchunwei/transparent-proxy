@@ -1,0 +1,15 @@
+[Unit]
+Description=Start durable transparent proxy capture for this boot
+Requires=tproxy-bootstrap.service
+Wants=network-online.target tproxy-gate.service tproxy-network.service
+After=network-online.target tproxy-bootstrap.service tproxy-gate.service tproxy-network.service docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 -B /usr/local/lib/transparent-proxy/core/worker.py boot
+TimeoutStartSec=120
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

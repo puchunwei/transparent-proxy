@@ -1,0 +1,13 @@
+[Unit]
+Description=Transparent proxy Docker explicit network
+After=docker.service tproxy-gate.service
+Before=tproxy-core.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 -B /usr/local/lib/transparent-proxy/core/worker.py network
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

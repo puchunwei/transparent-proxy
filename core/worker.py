@@ -14,6 +14,7 @@ from pathlib import Path
 if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from core import lifecycle
 from core.config import GATE_MARKS, direct_source, validate_v2
 from core.state import Trial
 from tproxy.config import DEFAULTS, Error, safe_executable, safe_file
@@ -25,6 +26,7 @@ STATE = Path("/var/lib/transparent-proxy")
 WORKER = "/usr/local/lib/transparent-proxy/core/worker.py"
 SERVICE, BACKEND, DNS_SERVICE = "tproxy.service", "tproxy-core.service", "tproxy-dns.service"
 AUDIT_SERVICE = "tproxy-audit.service"
+BOOT_SERVICE, GATE_SERVICE, NETWORK_SERVICE = "tproxy-boot.service", "tproxy-gate.service", "tproxy-network.service"
 ASSETS = "/usr/local/share/xray"
 # The core keeps only what transparent and explicit listeners need.
 CORE_CAPS = "net_admin,net_raw,net_bind_service"
@@ -288,23 +290,53 @@ def operate(action, path=DEVICE, seconds=None, transaction=None):
     gate = context()
     with operator_lock(gate):
         ledger = Trial(gate.state, None, gate.identity["boot_id"])
-        if action == "up":
+        if action in ("up", "boot"):
             safe_file(path, private=True)
             device = supported(json.loads(path.read_bytes()))
             ledger.ops = System(Capture(device))
+            if action == "boot":
+                record = ledger.startup(device)
+                return {"capture": "started", "transaction": record["id"], "scope": "current-boot"}
             record = ledger.start(device, seconds)
             return {"trial_active": True, "transaction": record["id"], "seconds": seconds}
         record = ledger.read()
         if record is not None:
             ledger.ops = System(Capture(record["device"]))
         if action == "off":
-            return {"authorization_removed": ledger.off()}
+            # Off also ends durable capture: a later boot must not restart what the operator stopped.
+            durable = disable_durable(gate) if lifecycle.enabled() else False
+            return {"authorization_removed": ledger.off(), "durable_disabled": durable}
+        if action == "enable":
+            safe_file(path, private=True)
+            installed = path.read_bytes()
+            if not enable_allowed(record, gate.identity["boot_id"], installed, ledger.ops):
+                raise Error("Enable durable capture from a committed trial of the installed device")
+            lifecycle.record_enable(installed)
+            gate.cmd("systemctl", "enable", BOOT_SERVICE, GATE_SERVICE, NETWORK_SERVICE)
+            return {"durable": True, "gate": lifecycle.apply_gate(True)}
+        if action == "disable":
+            return {"durable_disabled": disable_durable(gate)}
         if action == "commit":
             return {"committed": ledger.commit(), "scope": "current-boot"}
         if action == "expire":
             ledger.expire(transaction)
             return {}
         raise Error("Unknown worker action")
+
+
+def enable_allowed(record, boot_id, installed, ops):
+    """Durable capture pins only a device that a committed trial on this boot is running now."""
+    return bool(record and record["boot"] == boot_id and record["phase"] == "committed"
+                and record["device"] == supported(json.loads(installed)) and ops is not None
+                and record["capture"] == ops.capture())
+
+
+def disable_durable(rt):
+    lifecycle.record_disable()
+    rt.cmd("systemctl", "disable", BOOT_SERVICE)
+    # Without durable capture keep only the protected-network lock of explicit Docker mode.
+    lifecycle.apply_gate(False, remove=True)
+    return True
 
 
 def dns_lease(rt):
@@ -365,6 +397,23 @@ def dns_health(gate, ledger):
 
 
 def run_worker(action):
+    # Early-boot workers that do not depend on a trial authorization.
+    if action == "gate":
+        print(json.dumps({"gate": lifecycle.apply_gate(lifecycle.enabled())}), flush=True)
+        return
+    if action == "network":
+        print(json.dumps({"network": lifecycle.ensure_network()}), flush=True)
+        return
+    if action == "bootstrap":
+        print(json.dumps(lifecycle.prepare(), sort_keys=True), flush=True)
+        return
+    if action == "boot":
+        safe_file(DEVICE, private=True)
+        if not lifecycle.startup_allowed(DEVICE.read_bytes()):
+            print(json.dumps({"durable": False}), flush=True)
+            return
+        print(json.dumps(operate("boot")), flush=True)
+        return
     gate = context(read_only=True) if action in ("observe", "dns-health") else context()
     ledger = Trial(gate.state, None, gate.identity["boot_id"])
     if action == "dns-health":

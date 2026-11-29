@@ -62,6 +62,31 @@ class Trial:
             raise
         return record
 
+    def startup(self, device, seconds=300):
+        """Durable startup: verify capture once, then hold it for this boot without a rollback timer."""
+        data = self.read()
+        if data is not None:
+            if data["boot"] == self.boot:
+                raise Error("An authorization already exists for this boot")
+            if not self.ops.abandoned():
+                raise Error("Resources remain from another boot")
+            self.path.unlink()
+        self.ops.preflight(device)
+        record = {"id": uuid.uuid4().hex, "phase": "trial", "boot": self.boot,
+                  "deadline": self.clock() + seconds, "device": device, "capture": None}
+        atomic(self.path, record)
+        try:
+            self.ops.start()
+            record["capture"] = self.ops.capture()
+            if not record["capture"] or self.clock() >= record["deadline"]:
+                raise Error("Capture unavailable at startup")
+            record["phase"] = "committed"
+            atomic(self.path, record)
+        except BaseException:
+            self.off()
+            raise
+        return record
+
     def commit(self):
         data = self.read()
         if (not data or data["boot"] != self.boot or data["phase"] != "trial"

@@ -40,6 +40,14 @@ With `backend: xray`, `source_config` names the operator's Xray configuration. I
 
 To switch the source without losing capture, set `policy_update_file`, run `tproxy maintenance --allow NEW_SOURCE_SHA256 --seconds 120`, replace the source and restart `tproxy-core.service` within the window. During the window capture stays and the lease keeps renewing while the core restarts; the egress gate keeps blocking native traffic. After it expires, the restarted core must be running the new source or capture is withdrawn.
 
+## Durable startup, egress gate and Docker network
+
+`tproxy up` and `tproxy commit` last for the current boot. To start capture at every boot, run `tproxy enable` while a committed trial of the installed device is running. It pins that device's SHA-256 in `/etc/transparent-proxy/durable.json`, records the intent in `lifecycle.json` and enables `tproxy-boot.service`, `tproxy-gate.service` and `tproxy-network.service`. At startup `tproxy-bootstrap.service` authorizes the new boot, PID 1 and network namespace, and `tproxy-boot.service` starts capture only if the device file still matches the pin; an edited device refuses startup until it passes a trial and is enabled again. `tproxy disable` turns the intent off; `tproxy off` stops capture and also turns the intent off. `tproxy uninstall` refuses while durable capture is enabled.
+
+`tproxy-gate.service` runs before Docker. With durable capture enabled it applies the full egress lock from `/etc/transparent-proxy/settings.json`; with it disabled it keeps only the protected-network lock of explicit Docker mode, or nothing. The lock outlives the unit, and reapplying it replaces the table in one transaction. The installed Docker drop-in only orders Docker after the gate; a site that must not start Docker without the lock adds its own drop-in with `Requires=tproxy-gate.service`.
+
+In explicit Docker mode (`host_lock.docker_mode: explicit`), `tproxy-network.service` creates or verifies the owned internal Docker network described by `host_lock.proxy_network` before the core starts, so explicit listeners on its gateway address can bind.
+
 ## Inputs and outputs
 
 `--config` selects the device. The installed default is `/etc/transparent-proxy/device.json`. `render --source FILE` selects an alternative source for an external-source or v1 render. `render --format nft` emits nft text, `--format backend` emits canonical JSON and the default emits a JSON object with both.

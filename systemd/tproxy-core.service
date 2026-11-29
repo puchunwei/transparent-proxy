@@ -1,6 +1,7 @@
 [Unit]
 Description=Transparent proxy backend
-After=network-online.target
+Wants=tproxy-network.service
+After=network-online.target tproxy-gate.service tproxy-network.service
 PartOf=tproxy.service
 
 [Service]

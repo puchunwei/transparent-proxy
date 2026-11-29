@@ -235,5 +235,5 @@ class WorkerContract(unittest.TestCase):
                 self.assertEqual(up["seconds"], 600)
                 self.assertEqual(invoke("commit")[0]["committed"], up["transaction"])
                 worker.operate("expire", device, transaction=up["transaction"])
-                self.assertEqual(invoke("off")[0], {"authorization_removed": True})
+                self.assertEqual(invoke("off")[0], {"authorization_removed": True, "durable_disabled": False})
                 ops.stop.assert_called_once()

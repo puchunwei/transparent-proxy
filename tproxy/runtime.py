@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import time
 import uuid
-from .config import Error, SPECIAL, safe_file, safe_executable, tools
+from .config import Error, SPECIAL, root_controlled, safe_file, safe_executable, tools
 
 
 def execute(argv, data=None, check=True, timeout=8):
@@ -75,7 +75,7 @@ class Runtime:
             if part.is_symlink(): raise Error('State directory may not contain symlinks')
             if part.exists() and self.secure:
                 st = part.stat()
-                if st.st_uid != 0 or st.st_mode & 0o022: raise Error('State path must be root-controlled')
+                if not root_controlled(part, st) or st.st_mode & 0o022: raise Error('State path must be root-controlled')
         p.mkdir(parents=True, exist_ok=True, mode=0o700)
         p.chmod(0o700)
 

@@ -89,7 +89,7 @@ def parser():
     common.add_argument("--prefix", type=Path, default=argparse.SUPPRESS)
     result = SafeParser(prog="tproxy", parents=[common])
     commands = result.add_subparsers(dest="action", required=True)
-    for name in ("doctor", "init", "render", "migrate-config", "maintenance", "up", "commit", "off", "uninstall"):
+    for name in ("doctor", "init", "render", "migrate-config", "maintenance", "up", "commit", "enable", "disable", "off", "uninstall"):
         command = commands.add_parser(name, parents=[common])
         if name == "doctor":
             command.add_argument("--dependencies-only", action="store_true")

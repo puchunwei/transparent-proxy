@@ -130,6 +130,14 @@ def validate(data):
             except ValueError:raise Error('local_checks must address a literal loopback or localhost')
     return c
 
+def root_controlled(part, st):
+    """Root-owned, or the filesystem root itself under a container's mapped owner.
+
+    Whoever owns '/' can already replace every path below it, so its owner adds no
+    trust; it still must not be group- or world-writable."""
+    return st.st_uid == 0 or pathlib.Path(part) == pathlib.Path('/')
+
+
 def safe_file(path, private=False):
     p = pathlib.Path(path)
     # Reject symlinks at any component, not only the final file.
@@ -137,7 +145,7 @@ def safe_file(path, private=False):
         if part.is_symlink():
             raise Error('Symlink not allowed: '+str(part))
         st=part.stat()
-        if part!=p and (st.st_uid!=0 or st.st_mode & 0o022):
+        if part!=p and (not root_controlled(part, st) or st.st_mode & 0o022):
             raise Error('Parent directory is not root-controlled: '+str(part))
     s = p.stat()
     if not stat.S_ISREG(s.st_mode) or s.st_uid != 0 or s.st_mode & 0o022:
@@ -150,7 +158,7 @@ def safe_executable(path):
     # Root-controlled OS executable symlinks (e.g. /usr/bin/python3) are normal.
     for part in [p]+list(p.parents):
         st=part.lstat()
-        if st.st_uid!=0 or (not part.is_symlink() and st.st_mode & 0o022):
+        if not root_controlled(part, st) or (not part.is_symlink() and st.st_mode & 0o022):
             raise Error('Executable path is not root-controlled')
     resolved=p.resolve(strict=True)
     safe_file(resolved)

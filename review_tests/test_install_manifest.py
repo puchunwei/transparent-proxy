@@ -267,14 +267,36 @@ class ManifestContract(unittest.TestCase):
         self.assertEqual(self.manifest.read_bytes(), before)
         self.assertTrue(inst.verify_install(self.prefix))
 
+    def test_legacy_docker_gate_dropin_blocks_installation(self):
+        dropin = self.prefix / "etc/systemd/system/docker.service.d/90-transparent-proxy-gate.conf"
+        dropin.parent.mkdir(parents=True)
+        dropin.write_text("[Unit]\nRequires=transparent-proxy-gate.service\n")
+        with self.assertRaisesRegex(inst.InstallationError, "^Conflicting legacy service$"):
+            inst.install(self.prefix)
+        self.assertFalse(self.manifest.exists())
+
+    def test_durable_capture_must_be_disabled_before_uninstall(self):
+        inst.install(self.prefix)
+        lifecycle = self.prefix / "etc/transparent-proxy/lifecycle.json"
+        lifecycle.parent.mkdir(parents=True)
+        for content in ('{"version": 1, "enabled": true}', "not json"):
+            lifecycle.write_text(content)
+            with self.subTest(content=content), self.assertRaisesRegex(inst.InstallationError, "tproxy disable"):
+                inst.uninstall(self.prefix)
+            self.assertTrue((self.prefix / inst.LINK).is_symlink())
+        lifecycle.write_text('{"version": 1, "enabled": false}')
+        self.assertTrue(inst.uninstall(self.prefix)["changed"])
+
     def test_public_payload_excludes_private_material_and_legacy_launchers(self):
         for name in inst.FILES.values():
-            self.assertTrue(name.endswith((".py", ".service", ".timer")))
+            self.assertTrue(name.endswith((".py", ".service", ".timer", ".conf")))
             self.assertNotIn(name.split("/")[0], {"examples", "guard", "host", "policies", "reviews"})
         self.assertCountEqual([Path(name).name for name in inst.FILES.values() if name.endswith(".service")],
                               ["tproxy.service", "tproxy-core.service", "tproxy-observe.service",
                                "tproxy-gate.service", "tproxy-bootstrap.service", "tproxy-dns.service",
-                               "tproxy-dns-health.service", "tproxy-audit.service"])
+                               "tproxy-dns-health.service", "tproxy-audit.service", "tproxy-network.service",
+                               "tproxy-boot.service"])
+        self.assertIn("systemd/docker.service.d/50-tproxy-gate.conf", inst.FILES.values())
 
     def directory_names(self):
         return {p.relative_to(self.prefix).as_posix() for p in self.prefix.rglob("*") if p.is_dir()}
@@ -293,18 +315,22 @@ class ManifestContract(unittest.TestCase):
         checkout = Path(__file__).resolve().parents[1]
         with patch.object(inst, "SOURCE", checkout):
             inst.install(self.prefix)
-        for unit, module, action in (("gate", "host_lock", "apply"), ("bootstrap", "bootstrap", "prepare")):
+        library = "/usr/local/lib/transparent-proxy/"
+        expected = {"gate": "core/worker.py gate", "network": "core/worker.py network", "boot": "core/worker.py boot",
+                    "bootstrap": "core/worker.py bootstrap"}
+        for unit, command in expected.items():
             with self.subTest(unit=unit):
                 parser = configparser.ConfigParser(interpolation=None)
                 parser.read(self.prefix / f"etc/systemd/system/tproxy-{unit}.service")
                 argv = shlex.split(parser["Service"]["ExecStart"])
-                script = f"/usr/local/lib/transparent-proxy/platforms/linux/guard/{module}.py"
-                self.assertEqual(argv[:4], ["/usr/bin/python3", "-B", script, action])
+                script, action = command.split()
+                self.assertEqual(argv, ["/usr/bin/python3", "-B", library + script, action])
                 self.assertTrue((self.prefix / argv[2].lstrip("/")).is_file())
-                if unit == "gate":
-                    self.assertEqual(argv[4:], ["--config", "/etc/transparent-proxy/settings.json"])
-                    self.assertEqual(shlex.split(parser["Service"]["ExecStop"]),
-                                     [*argv[:3], "remove", *argv[4:]])
+                # The gate's lock outlives the unit, as in the legacy deployment.
+                self.assertNotIn("ExecStop", parser["Service"])
+        dropin = (self.prefix / "etc/systemd/system/docker.service.d/50-tproxy-gate.conf").read_text()
+        self.assertIn("After=tproxy-gate.service", dropin)
+        self.assertNotIn("Requires=", dropin)
 
     def init_device(self):
         with redirect_stdout(io.StringIO()):

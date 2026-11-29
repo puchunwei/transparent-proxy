@@ -1,14 +1,14 @@
 [Unit]
-Description=Transparent proxy egress lock
-After=network-pre.target local-fs.target
-Before=docker.service
+Description=Transparent proxy egress gate for the durable intent
+After=local-fs.target
+Before=docker.service tproxy-network.service tproxy-core.service tproxy-boot.service
 DefaultDependencies=no
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/bin/python3 -B /usr/local/lib/transparent-proxy/platforms/linux/guard/host_lock.py apply --config /etc/transparent-proxy/settings.json
-ExecStop=/usr/bin/python3 -B /usr/local/lib/transparent-proxy/platforms/linux/guard/host_lock.py remove --config /etc/transparent-proxy/settings.json
+# No ExecStop: like the legacy gate, the lock outlives the unit; tproxy disable or off adjusts it.
+ExecStart=/usr/bin/python3 -B /usr/local/lib/transparent-proxy/core/worker.py gate
 UMask=0077
 
 [Install]
