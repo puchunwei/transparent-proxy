@@ -212,6 +212,17 @@ class WorkerContract(unittest.TestCase):
         with self.assertRaises(state.Error):
             system.stop()
         self.assertFalse(any("stop" in c.args for c in rt.cmd.call_args_list))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "cgroup.controllers").touch()
+            grp = root / "system.slice" / worker.SERVICE
+            grp.mkdir(parents=True)
+            info = {"ActiveState": "inactive", "MainPID": "0", "ControlGroup": ""}
+            (grp / "cgroup.events").write_text("populated 1\nfrozen 0\n")
+            self.assertFalse(system.vacant(worker.SERVICE, info, root))
+            (grp / "cgroup.events").write_text("populated 0\nfrozen 0\n")
+            self.assertTrue(system.vacant(worker.SERVICE, info, root))
+            self.assertFalse(system.vacant(worker.SERVICE, dict(info, MainPID="15"), root))
 
     def test_cli_trial_commit_and_off_share_the_worker_ledger(self):
         with tempfile.TemporaryDirectory() as tmp:

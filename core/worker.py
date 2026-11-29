@@ -209,13 +209,34 @@ class System:
         self.rt = rt
 
     def info(self, unit):
-        keys = ("ActiveState", "FragmentPath", "DropInPaths", "NeedDaemonReload", "LoadState", "MainPID")
+        keys = ("ActiveState", "FragmentPath", "DropInPaths", "NeedDaemonReload", "LoadState", "MainPID",
+                "ControlGroup")
         result = self.rt.cmd("systemctl", "show", unit, "--property=" + ",".join(keys))
         data = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
         if (data.get("FragmentPath") != "/etc/systemd/system/" + unit or data.get("DropInPaths") != ""
                 or data.get("NeedDaemonReload") != "no" or data.get("LoadState") != "loaded"):
             raise Error("Unit ownership or loaded version differs")
         return data
+
+    @staticmethod
+    def vacant(unit, info, root=Path("/sys/fs/cgroup")):
+        if info.get("ActiveState") not in ("inactive", "failed") or info.get("MainPID") != "0":
+            return False
+        group = "system.slice/" + unit
+        if info.get("ControlGroup") not in ("", "/" + group):
+            return False
+        if (root / "cgroup.controllers").is_file():
+            directory = root / group
+            if not directory.exists():
+                return True
+            counters = dict(line.split() for line in (directory / "cgroup.events").read_text().splitlines())
+            return counters.get("populated") == "0"
+        # Legacy systemd hierarchy has no aggregate populated counter.
+        legacy = root / "systemd"
+        if not (legacy / "cgroup.procs").is_file():
+            raise Error("Cannot verify service cgroup")
+        directory = legacy / group
+        return not directory.exists() or not any(p.read_text().strip() for p in directory.rglob("cgroup.procs"))
 
     def preflight(self, device):
         # A copied device file must not start capture on another machine. Cleanup paths skip this check.
@@ -228,7 +249,8 @@ class System:
         from core.installation import verify_install
         verify_install()
         for unit in self.units():
-            if self.info(unit).get("ActiveState") != "inactive":
+            info = self.info(unit)
+            if info.get("ActiveState") != "inactive" or not self.vacant(unit, info):
                 raise Error("An existing service occupies the trial scope")
         if rt_device_source(device):
             self.rt.source()
@@ -273,8 +295,7 @@ class System:
         return status["transaction"] if status["capture_active"] else None
 
     def abandoned(self):
-        states = {self.info(unit).get("ActiveState") for unit in self.units()}
-        if not states <= {"inactive", "failed"}:
+        if not all(self.vacant(unit, self.info(unit)) for unit in self.units()):
             return False
         with self.rt.lock():
             if self.rt.nft() or self.rt.divert() or self.rt.owned_rules() or self.rt.table_routes():
@@ -289,8 +310,8 @@ class System:
             self.info(unit)
         self.rt.cmd("systemctl", "stop", *units, timeout=70)
         for unit in units:
-            if self.info(unit).get("ActiveState") not in ("failed", "inactive"):
-                raise Error("Services still active")
+            if not self.vacant(unit, self.info(unit)):
+                raise Error("Capture services or descendants still active")
         with self.rt.lock():
             self.rt.cleanup()
 
