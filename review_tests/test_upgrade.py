@@ -375,6 +375,45 @@ class SourceCheckout(unittest.TestCase):
                 upgrade.release_files(source)
 
 
+class StagedManager(Fixture):
+    def test_the_staged_manager_runs_an_upgrade_with_only_its_own_files(self):
+        # The service imports nothing but the staged MANAGER copy. Run the copy in a separate process,
+        # isolated from this checkout, through a complete upgrade of the staging prefix.
+        import subprocess
+        import sys
+        root = Path(__file__).resolve().parents[1]
+        with patch.object(inst, "SOURCE", root):
+            _, directory = self.stage()
+        library = directory / "manager" / inst.LIB
+        self.assertEqual(sorted(p.relative_to(library).as_posix() for p in library.rglob("*") if p.is_file()),
+                         sorted(upgrade.MANAGER))
+        program = f"""
+import contextlib, sys
+from pathlib import Path
+sys.path.insert(0, {str(library)!r})
+from core import installation as inst, upgrade
+assert Path(upgrade.__file__).is_relative_to({str(library)!r})
+inst._doctor = lambda root: None
+upgrade.STATE = Path({str(self.state)!r})
+host = upgrade.Host()
+calls = []
+host.snapshot = lambda: {{"capture": True}}
+host.stop = lambda: calls.append("stop")
+host.start = lambda: calls.append("start")
+host.reload = lambda: calls.append("reload")
+host.sample = lambda capture, since: {{"failures": [], "record": 1, "units": []}}
+host.restarts = lambda unit: None
+with upgrade.Host.lock(host):
+    pass
+host.lock = contextlib.nullcontext
+state = upgrade.execute(Path({str(directory)!r}), host, prefix=Path({str(self.prefix)!r}),
+                        out=lambda *a, **k: None, sleep=lambda s: None)
+print(state, calls)
+"""
+        result = subprocess.run([sys.executable, "-I", "-B", "-c", program], capture_output=True, text=True, cwd="/")
+        self.assertEqual(result.stdout.strip(), "upgraded ['stop', 'reload', 'start']", result.stderr[-800:])
+
+
 class Payload(unittest.TestCase):
     def test_manager_is_installed_and_launched_from_the_checkout(self):
         root = Path(__file__).resolve().parents[1]

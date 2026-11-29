@@ -282,9 +282,16 @@ class Host:
 
     @contextlib.contextmanager
     def lock(self):
-        from core import worker
-        with worker.operator_lock(worker.context()):
+        # The lock every release's worker takes for tproxy up/off/commit (core.worker.operator_lock).
+        # Taken here directly: the staged manager carries only its own modules, not the runtime.
+        if os.path.islink(STATE) or not os.path.isdir(STATE):
+            raise Refused("State directory missing or a symlink")
+        fd = os.open(STATE / "operator.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
             yield
+        finally:
+            os.close(fd)
 
     def systemctl(self, *args, check=True, timeout=30):
         result = subprocess.run(["/usr/bin/systemctl", *args], capture_output=True, text=True, timeout=timeout,
