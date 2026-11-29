@@ -201,12 +201,18 @@ class StartupLedger(Scratch):
 
 class FilesystemRoot(unittest.TestCase):
     def test_only_the_filesystem_root_may_carry_a_mapped_owner(self):
-        from tproxy.config import root_controlled
-        mapped, root = types.SimpleNamespace(st_uid=505), types.SimpleNamespace(st_uid=0)
-        self.assertTrue(root_controlled(Path("/"), mapped))
-        self.assertTrue(root_controlled(Path("/etc"), root))
-        self.assertFalse(root_controlled(Path("/etc"), mapped))
-        self.assertFalse(root_controlled(Path("/etc/transparent-proxy"), mapped))
+        from tproxy import config
+        mapped, root, other = (types.SimpleNamespace(st_uid=uid) for uid in (505, 0, 1000))
+        # A host whose filesystem root a mapped user owns trusts that user for directories.
+        with patch.object(config.os, "stat", return_value=types.SimpleNamespace(st_uid=505)):
+            self.assertEqual(config.trusted_owners(), {0, 505})
+            self.assertTrue(config.root_controlled(Path("/usr/local"), mapped))
+            self.assertTrue(config.root_controlled(Path("/etc"), root))
+            self.assertFalse(config.root_controlled(Path("/usr/local"), other))
+        # An ordinary host trusts root only.
+        with patch.object(config.os, "stat", return_value=types.SimpleNamespace(st_uid=0)):
+            self.assertEqual(config.trusted_owners(), {0})
+            self.assertFalse(config.root_controlled(Path("/usr/local"), mapped))
         with patch.object(lifecycle.os, "stat", return_value=types.SimpleNamespace(st_uid=505)):
             self.assertEqual(lifecycle.root_owner(), 505)
         with patch.object(lifecycle.os, "stat", return_value=types.SimpleNamespace(st_uid=1234)):

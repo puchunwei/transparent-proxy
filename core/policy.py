@@ -58,7 +58,7 @@ def read(path, source_hash, now=None, owner=0):
         for part in path.parents:
             entry = part.lstat()
             if (not stat.S_ISDIR(entry.st_mode) or entry.st_mode & 0o022
-                    or entry.st_uid not in (0, owner) and part != Path("/")):
+                    or entry.st_uid not in (0, owner, os.stat("/").st_uid)):
                 raise ValueError("Unsafe policy maintenance parent")
         data = os.read(fd, 8193)
         if len(data) > 8192:

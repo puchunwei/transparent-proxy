@@ -130,12 +130,17 @@ def validate(data):
             except ValueError:raise Error('local_checks must address a literal loopback or localhost')
     return c
 
-def root_controlled(part, st):
-    """Root-owned, or the filesystem root itself under a container's mapped owner.
+def trusted_owners():
+    """Root, plus the owner of '/' on hosts (some containers) where a mapped user owns it.
 
-    Whoever owns '/' can already replace every path below it, so its owner adds no
-    trust; it still must not be group- or world-writable."""
-    return st.st_uid == 0 or pathlib.Path(part) == pathlib.Path('/')
+    Whoever owns '/' can already replace every directory below it, so trusting that
+    user for directory ownership adds no exposure. On ordinary hosts this is root only."""
+    return {0, os.stat('/').st_uid}
+
+
+def root_controlled(part, st):
+    """Directory ownership check; files the tool reads must still be owned by root."""
+    return st.st_uid in trusted_owners()
 
 
 def safe_file(path, private=False):

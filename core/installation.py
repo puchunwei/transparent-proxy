@@ -61,10 +61,14 @@ def _present(path):
     return os.path.lexists(path)
 
 
+def _owners():
+    return {0, os.geteuid(), os.stat("/").st_uid}
+
+
 def _directory(path):
     info = path.lstat()
-    # The filesystem root may carry a container's mapped owner; it must still not be writable by others.
-    if (not stat.S_ISDIR(info.st_mode) or (info.st_uid not in (0, os.geteuid()) and path != Path("/")) or
+    # The owner of '/' (a container's mapped user on some hosts) is trusted like root for directories.
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in _owners() or
             info.st_mode & 0o022):
         raise InstallationError("Unsafe installation directory")
 
@@ -92,7 +96,7 @@ def _lock(prefix):
         raise InstallationError("Prefix must be an existing absolute directory without symlinks")
     for ancestor in reversed(prefix.parents):
         info = ancestor.lstat()
-        if ((info.st_uid not in (0, os.geteuid()) and ancestor != Path("/")) or
+        if (info.st_uid not in _owners() or
                 (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX)):
             raise InstallationError("Unsafe installation prefix ancestor")
     _directory(prefix)
