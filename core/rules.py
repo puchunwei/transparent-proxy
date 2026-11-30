@@ -4,11 +4,14 @@ import hashlib
 import ipaddress
 import itertools
 import json
+import os
 import re
+import stat
+import tempfile
 from pathlib import Path
 
 from core.config import SELECTOR
-from tproxy.config import Error, safe_file
+from tproxy.config import Error, root_controlled, safe_file
 
 LISTS = ("direct", "proxy", "block")
 LIMIT = 2**20
@@ -168,3 +171,107 @@ def installed_digest(device, source_bytes=None):
     if source_bytes is None:
         source_bytes = Path(device["source_config"]).read_bytes()
     return effective_digest(source_bytes, installed_rules(device))
+
+
+def dump(rules):
+    return (json.dumps(rules, sort_keys=True, indent=2) + "\n").encode()
+
+
+def rules_path(device):
+    if "rules_file" not in device:
+        raise ValueError("Set rules_file in the device configuration to manage rules")
+    return Path(device["rules_file"])
+
+
+def sibling(path, suffix):
+    return path.with_name(path.name + suffix)
+
+
+def check_parent(path):
+    for part in path.parents:
+        info = part.lstat()
+        if not stat.S_ISDIR(info.st_mode) or not root_controlled(part, info) or info.st_mode & 0o022:
+            raise ValueError("Unsafe routing rules directory")
+
+
+def _sync_parent(path):
+    fd = os.open(path.parent, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _write(path, data):
+    check_parent(path)
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".rules-")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(fd)
+        os.replace(temporary, path)
+        _sync_parent(path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def _remove(path):
+    check_parent(path)
+    path.unlink(missing_ok=True)
+    _sync_parent(path)
+
+
+def _parsed(data):
+    return {"version": 1} if data is None else parse(data)
+
+
+def difference(active, pending):
+    def extra(first, second):
+        result = {}
+        for name in LISTS:
+            others = set(second.get(name, []))
+            items = [v for v in first.get(name, []) if v not in others]
+            if items:
+                result[name] = items
+        return result
+    return {"added": extra(pending, active), "removed": extra(active, pending)}
+
+
+def view(path, action, pending=False, installed=False):
+    staged = sibling(path, ".pending")
+    if action == "list":
+        return _parsed(read_file(staged if pending else path, installed))
+    data = read_file(staged, installed)
+    if data is None:
+        return {"pending": False}
+    return dict(pending=True, **difference(_parsed(read_file(path, installed)), parse(data)))
+
+
+def edit(device, action, name, entries):
+    path = rules_path(device)
+    staged = sibling(path, ".pending")
+    check_parent(path)
+    if action == "discard":
+        _remove(staged)
+        return {"pending": False}
+    data = read_installed(staged)
+    policy = _parsed(read_installed(path) if data is None else data)
+    for item in dict.fromkeys(entry(v) for v in entries):
+        existing = next((key for key in LISTS if item in policy.get(key, [])), None)
+        if action == "remove":
+            if existing is None:
+                raise ValueError("Routing rule entry does not exist")
+            policy[existing].remove(item)
+        elif existing is None:
+            policy.setdefault(name, []).append(item)
+        elif existing != name:
+            if existing == "direct":
+                raise ValueError("Routing rule entry already belongs to direct")
+            if existing == "proxy":
+                raise ValueError("Routing rule entry already belongs to proxy")
+            raise ValueError("Routing rule entry already belongs to block")
+    data = dump(policy)
+    check_dns(parse(data), device)
+    _write(staged, data)
+    return {"pending": True}

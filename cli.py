@@ -99,9 +99,21 @@ def parser():
     result = SafeParser(prog="tproxy", parents=[common])
     commands = result.add_subparsers(dest="action", required=True)
     for name in ("doctor", "init", "render", "migrate-config", "maintenance", "up", "commit", "enable", "disable", "off",
-                 "upgrade", "uninstall", "observe"):
+                 "upgrade", "uninstall", "observe", "rule", "route"):
         command = commands.add_parser(name, parents=[common])
-        if name == "doctor":
+        if name == "rule":
+            sub = command.add_subparsers(dest="operation", required=True)
+            for op in ("add", "remove", "list", "diff", "discard"):
+                leaf = sub.add_parser(op, parents=[common])
+                if op == "add":
+                    leaf.add_argument("list_name", choices=("direct", "proxy", "block"))
+                if op in ("add", "remove"):
+                    leaf.add_argument("entries", nargs="+")
+                if op in ("list", "diff"):
+                    leaf.add_argument("--rules", type=Path)
+                if op == "list":
+                    leaf.add_argument("--pending", action="store_true")
+        elif name == "doctor":
             command.add_argument("--dependencies-only", action="store_true")
         elif name == "init":
             command.add_argument("--backend", choices=("direct",), default="direct")
@@ -159,6 +171,32 @@ def duration(value):
     return seconds
 
 
+def installed_device(path, prefix):
+    from tproxy.config import safe_file
+    if os.geteuid() != 0 or prefix != Path("/") or path != Path("/") / DEFAULT_DEVICE:
+        raise ValueError("Live commands require root and the installed configuration")
+    safe_file(path, private=True)
+    return validate_v2(json.loads(path.read_bytes()))
+
+
+def rule_command(args, path, prefix):
+    from core import rules
+    if args.operation in ("list", "diff"):
+        if args.rules is None:
+            target = rules.rules_path(installed_device(path, prefix))
+        else:
+            if hasattr(args, "config"):
+                validate_v2(json.loads(path.read_bytes()))
+            target = args.rules
+        return rules.view(target, args.operation, getattr(args, "pending", False), args.rules is None)
+    from core.worker import context, operator_lock
+    if os.geteuid() != 0 or prefix != Path("/") or path != Path("/") / DEFAULT_DEVICE:
+        raise ValueError("Live commands require root and the installed configuration")
+    with operator_lock(context()):
+        device = installed_device(path, prefix)
+        return rules.edit(device, args.operation, getattr(args, "list_name", None), getattr(args, "entries", ()))
+
+
 def main(argv=None):
     try:
         args = parser().parse_args(argv)
@@ -189,6 +227,10 @@ def main(argv=None):
                 with os.fdopen(fd, "wb") as stream:
                     stream.write(content)
             info = {"created": str(path)}
+        elif args.action == "rule":
+            info = rule_command(args, path, prefix)
+        elif args.action == "route":
+            raise ValueError("Expected a route operation")
         elif args.action == "render":
             data = render(json.loads(path.read_bytes()), args.source, args.rules)
             content = (data["nft"] if args.format == "nft" else

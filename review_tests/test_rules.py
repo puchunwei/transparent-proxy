@@ -1,10 +1,13 @@
 """Routing policy tests use only offline, synthetic configurations."""
 import copy
+import contextlib
 import hashlib
+import io
 import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import cli
 from core import rules
@@ -117,3 +120,53 @@ class Format(unittest.TestCase):
             self.assertIn("domain:example.cn", str(runtime["dns"]))
             with self.assertRaises(ValueError):
                 cli.render(dict(schema_version=2, backend="direct"), rules_path=override)
+
+
+class Editing(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / "rules"
+        self.pending = Path(str(self.path) + ".pending")
+        self.device = dict(backend="xray", rules_file=str(self.path))
+        for target in ("core.rules.safe_file", "core.rules.check_parent"):
+            mock = patch(target)
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def edit(self, action, *entries, name=None):
+        return rules.edit(self.device, action, name, entries)
+
+    def test_edit_and_diff(self):
+        self.path.write_bytes(b'{"version":1,"proxy":["domain:example.cn"]}')
+        self.edit("add", "FULL:X.EXAMPLE.CN", "full:x.example.cn", name="direct")
+        self.assertEqual(self.pending.stat().st_mode & 0o777, 0o600)
+        self.edit("remove", "domain:example.cn")
+        self.assertEqual(rules.view(self.path, "diff"), {
+            "pending": True, "added": {"direct": ["full:x.example.cn"]},
+            "removed": {"proxy": ["domain:example.cn"]}})
+        self.edit("discard")
+        self.assertEqual(rules.view(self.path, "diff"), {"pending": False})
+        self.assertEqual(rules.view(self.path, "list")["proxy"], ["domain:example.cn"])
+
+    def test_rejection_preserves_pending(self):
+        self.edit("add", "domain:example.test", name="block")
+        before = self.pending.read_bytes()
+        with self.assertRaisesRegex(ValueError, "block"):
+            self.edit("add", "domain:example.test", name="direct")
+        self.device["dns"] = {"mode": "fake"}
+        for action, name, entries in (("add", "direct", ["geosite:cn"]), ("add", "proxy", ["bad"]),
+                                      ("remove", None, ["domain:example.test", "keyword:unknown"])):
+            with self.assertRaises(ValueError):
+                self.edit(action, *entries, name=name)
+            self.assertEqual(self.pending.read_bytes(), before)
+
+    def test_offline_and_live_cli(self):
+        for cmd, expected in ((["list", "--pending"], {"version": 1}), (["diff"], {"pending": False})):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(cli.main(["rule", *cmd, "--rules", str(self.path)]), 0)
+                self.assertEqual(json.loads(out.getvalue()), expected)
+        with patch("os.geteuid", return_value=505), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(cli.main(["rule", "add", "direct", "domain:example.cn"]), 1)
+        with self.assertRaisesRegex(ValueError, "Set rules_file"):
+            rules.edit({}, "discard", None, ())
