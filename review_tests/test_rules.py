@@ -7,7 +7,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import cli
 from core import rules
@@ -170,3 +170,161 @@ class Editing(unittest.TestCase):
             self.assertEqual(cli.main(["rule", "add", "direct", "domain:example.cn"]), 1)
         with self.assertRaisesRegex(ValueError, "Set rules_file"):
             rules.edit({}, "discard", None, ())
+
+
+class Publishing(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / "rules"
+        self.pending = rules.sibling(self.path, ".pending")
+        self.previous = rules.sibling(self.path, ".previous")
+        self.window = self.path.parent / "window"
+        self.active = b'{"version":1}'
+        self.candidate = b'{"version":1,"proxy":["domain:example.cn"]}'
+        self.path.write_bytes(self.active)
+        self.pending.write_bytes(self.candidate)
+        self.rt = Mock()
+        self.rt.identity = {"boot_id": "test"}
+        self.rt.device = validate_v2(dict(schema_version=2, backend="xray", source_config="/source",
+                                          rules_file=str(self.path), policy_update_file=str(self.window)))
+        self.raw = json.dumps(source()).encode()
+        self.rt.source_bytes.return_value = self.raw
+        self.ops = Mock()
+        self.ops.capture.return_value = "generation"
+        for target in ("core.rules.safe_file", "core.rules.check_parent"):
+            mock = patch(target)
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def apply(self, **kwargs):
+        return rules.apply(self.rt, self.ops, **kwargs)
+
+    def test_inactive(self):
+        self.ops.capture.return_value = None
+        self.assertEqual(self.apply(), {"applied": True, "restarted": False})
+        self.assertEqual(self.path.read_bytes(), self.candidate)
+        self.assertFalse(self.pending.exists())
+        self.ops.restart.assert_not_called()
+        self.assertFalse(self.window.exists())
+
+    def test_trial_is_refused(self):
+        from core.state import Trial
+        for phase in ("trial", "arming"):
+            with patch.object(Trial, "live") as live:
+                live.return_value.read.return_value = {"phase": phase}
+                with self.assertRaisesRegex(ValueError, "commit or off"):
+                    rules.PublishSystem(self.rt).capture()
+        self.assertEqual(self.path.read_bytes(), self.active)
+
+    def test_dry_run(self):
+        self.assertTrue(self.apply(dry_run=True)["validated"])
+        self.assertEqual(self.path.read_bytes(), self.active)
+        self.assertFalse(self.window.exists())
+        self.ops.capture.assert_not_called()
+
+    def test_success_order(self):
+        events = []
+        original = rules._write
+        def write(path, data):
+            self.assertTrue(self.window.is_file())
+            events.append(path.name)
+            original(path, data)
+        self.ops.restart.side_effect = lambda **kw: events.append("restart")
+        self.ops.verify.side_effect = lambda *a, **kw: events.append("verify")
+        with patch.object(rules, "_write", side_effect=write):
+            result = self.apply()
+        self.assertEqual(events, ["rules.previous", "rules", "restart", "verify"])
+        self.assertEqual(self.previous.read_bytes(), self.active)
+        self.assertFalse(self.pending.exists())
+        record = json.loads(self.window.read_bytes())
+        self.assertEqual(result["transaction"], record["transaction"])
+        self.assertEqual(record["source_hashes"], [rules.effective_digest(self.raw, data)
+                                                  for data in (self.active, self.candidate)])
+
+    def test_rollback(self):
+        for previous in (self.active, None):
+            if previous is None:
+                self.path.unlink()
+            self.ops.reset_mock()
+            self.ops.verify.side_effect = [ValueError("unhealthy"), None]
+            result = self.apply()
+            self.assertTrue(result["rolled_back"])
+            self.assertFalse(result["applied"])
+            self.assertEqual(self.path.read_bytes() if self.path.exists() else None, previous)
+            self.assertEqual(self.pending.read_bytes(), self.candidate)
+            self.assertEqual(self.ops.restart.call_count, 2)
+
+    def test_check_and_rollback_failure(self):
+        self.ops.check.side_effect = ValueError("private check error")
+        result = self.apply(check="check 'two words'")
+        argv, timeout = self.ops.check.call_args.args
+        self.assertEqual(argv, ["check", "two words"])
+        self.assertTrue(0 < timeout <= 120)
+        self.assertTrue(result["rolled_back"])
+        self.assertNotIn("private", str(result))
+        self.ops.verify.side_effect = ValueError()
+        self.assertFalse(self.apply()["rolled_back"])
+
+    def test_rejected_xray_is_private(self):
+        from core import worker
+        with patch.object(worker, "backend_binary", return_value="/xray"), \
+                patch("subprocess.run", return_value=Mock(returncode=1, stderr=b"private")) as run:
+            with self.assertRaisesRegex(ValueError, "^Xray rejected the candidate configuration$"):
+                rules.apply(self.rt, rules.PublishSystem(self.rt))
+        self.assertEqual(run.call_args.kwargs["timeout"], 30)
+        self.assertIn("-test", run.call_args.args[0])
+        self.assertEqual(self.path.read_bytes(), self.active)
+        self.assertFalse(self.window.exists())
+        self.assertFalse(self.previous.exists())
+
+    def test_slow_check_reserves_rollback_time(self):
+        def slow(argv, timeout):
+            self.assertTrue(0 < timeout <= 80)
+            records.append(self.window.read_bytes())
+            raise TimeoutError()
+        records = []
+        self.ops.check.side_effect = slow
+        self.assertTrue(self.apply(check="check")["rolled_back"])
+        self.assertEqual(records, [self.window.read_bytes()])
+
+    def test_changed_window_is_not_overwritten_on_failure(self):
+        def change(*_, **kwargs):
+            self.window.write_bytes(b"{}")
+            raise ValueError()
+        self.ops.verify.side_effect = change
+        self.assertFalse(self.apply()["rolled_back"])
+        self.assertEqual(self.window.read_bytes(), b"{}")
+        self.assertEqual(self.ops.restart.call_count, 1)
+        self.assertTrue(self.pending.exists())
+
+    def test_live_verification_checks_pid_generation_and_local_probes(self):
+        self.rt.device["checks"] = {"local": ["test"]}
+        self.rt.bin = {"curl": "curl"}
+        self.rt.status.return_value = {"transaction": "generation", "capture_active": True}
+        self.rt.backend_owns_listeners.side_effect = [False, True]
+        with patch("core.worker.System.info", return_value={"MainPID": "42", "ActiveState": "active"}), \
+                patch("time.sleep"), patch("tproxy.health.probe", return_value={"ok": False}) as probe:
+            with self.assertRaisesRegex(ValueError, "Local checks failed"):
+                rules.PublishSystem(self.rt).verify("generation", True)
+            probe.assert_called_once_with("curl", "test")
+        self.rt.backend_owns_listeners.assert_called_with("42")
+
+    def test_cli_holds_lock_for_apply(self):
+        held = []
+        @contextlib.contextmanager
+        def lock(gate):
+            held.append(True)
+            try:
+                yield
+            finally:
+                held.pop()
+        def apply(*args, **kwargs):
+            self.assertEqual(held, [True])
+            return {"applied": False, "rolled_back": False}
+        with patch("core.worker.context"), patch("core.worker.operator_lock", lock), \
+                patch("os.geteuid", return_value=0), patch("cli.installed_device", return_value=self.rt.device), \
+                patch("core.worker.Capture"), patch.object(rules, "apply", apply), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(cli.main(["rule", "apply"]), 1)
+            self.assertIn("tproxy off", err.getvalue())

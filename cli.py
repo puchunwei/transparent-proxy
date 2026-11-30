@@ -77,7 +77,6 @@ def write_new(path, data):
 def maintenance(path, allowed, seconds):
     """Authorize one bounded switch of the xray source; the record is root-owned and private."""
     from core import policy, rules
-    from tproxy.runtime import atomic
     if os.geteuid() != 0 or path != Path("/") / DEFAULT_DEVICE:
         raise ValueError("Maintenance requires root and the installed configuration")
     device = validate_v2(json.loads(path.read_bytes()))
@@ -86,9 +85,7 @@ def maintenance(path, allowed, seconds):
     current = rules.installed_digest(device)
     if not re.fullmatch("[0-9a-f]{64}", allowed):
         raise ValueError("Expected a SHA-256 digest")
-    record = policy.record(current, allowed, seconds)
-    target = Path(device["policy_update_file"])
-    atomic(target, record)
+    record = policy.publish(device["policy_update_file"], current, allowed, seconds)
     return {"transaction": record["transaction"], "deadline": record["deadline"], "source_hashes": record["source_hashes"]}
 
 
@@ -103,7 +100,7 @@ def parser():
         command = commands.add_parser(name, parents=[common])
         if name == "rule":
             sub = command.add_subparsers(dest="operation", required=True)
-            for op in ("add", "remove", "list", "diff", "discard"):
+            for op in ("add", "remove", "list", "diff", "discard", "apply"):
                 leaf = sub.add_parser(op, parents=[common])
                 if op == "add":
                     leaf.add_argument("list_name", choices=("direct", "proxy", "block"))
@@ -113,6 +110,11 @@ def parser():
                     leaf.add_argument("--rules", type=Path)
                 if op == "list":
                     leaf.add_argument("--pending", action="store_true")
+                if op == "apply":
+                    leaf.add_argument("--seconds", type=int, default=120)
+                    leaf.add_argument("--check")
+                    leaf.add_argument("--check-timeout", type=int, default=120)
+                    leaf.add_argument("--dry-run", action="store_true")
         elif name == "doctor":
             command.add_argument("--dependencies-only", action="store_true")
         elif name == "init":
@@ -194,6 +196,12 @@ def rule_command(args, path, prefix):
         raise ValueError("Live commands require root and the installed configuration")
     with operator_lock(context()):
         device = installed_device(path, prefix)
+        if args.operation == "apply":
+            from core.worker import Capture
+            rules.rules_path(device)
+            rt = Capture(device)
+            return rules.apply(rt, rules.PublishSystem(rt), seconds=args.seconds, check=args.check,
+                               check_timeout=args.check_timeout, dry_run=args.dry_run)
         return rules.edit(device, args.operation, getattr(args, "list_name", None), getattr(args, "entries", ()))
 
 
@@ -229,6 +237,11 @@ def main(argv=None):
             info = {"created": str(path)}
         elif args.action == "rule":
             info = rule_command(args, path, prefix)
+            if info.get("applied") is False:
+                print(canonical(info))
+                if not info["rolled_back"]:
+                    print("Run tproxy off to restore ordinary networking", file=sys.stderr)
+                return 1
         elif args.action == "route":
             raise ValueError("Expected a route operation")
         elif args.action == "render":

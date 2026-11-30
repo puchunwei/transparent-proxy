@@ -210,6 +210,15 @@ class Capture(Runtime):
 
     prepare_direct = prepare_backend
 
+    def backend_owns_listeners(self, pid):
+        if not pid.isdigit() or int(pid) <= 1:
+            return False
+        port = str(self.c["listen_port"])
+        sockets = self.cmd("ss", "-H", "-lnutp", "sport", "=", ":" + port).stdout
+        owned = {line.split()[0] for line in sockets.splitlines() if
+                 "127.0.0.1:" + port in line.split() and re.search(r"\bpid=" + pid + r",", line)}
+        return {"tcp", "udp"} <= owned
+
 
 class System:
     def __init__(self, rt):
@@ -506,13 +515,8 @@ def run_worker(action):
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             pid = System(rt).info(BACKEND).get("MainPID", "0")
-            if pid.isdigit() and int(pid) > 1:
-                port = str(rt.c["listen_port"])
-                sockets = rt.cmd("ss", "-H", "-lnutp", "sport", "=", ":" + port).stdout
-                owned = {line.split()[0] for line in sockets.splitlines() if
-                         "127.0.0.1:" + port in line.split() and re.search(r"\bpid=" + pid + r",", line)}
-                if {"tcp", "udp"} <= owned:
-                    break
+            if rt.backend_owns_listeners(pid):
+                break
             time.sleep(.1)
         else:
             raise Error("Backend listeners do not match service identity")

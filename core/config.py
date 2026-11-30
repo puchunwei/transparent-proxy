@@ -325,6 +325,11 @@ def validate_v2(device):
                 or ".." in PurePosixPath(path).parts or path == "/"):
             raise ValueError("The policy maintenance file needs an absolute path")
         normalized["policy_update_file"] = path
+    if "rules_file" in normalized:
+        rules = normalized["rules_file"]
+        paths = [rules, rules + ".pending", rules + ".previous", path, normalized["source_config"]]
+        if len({PurePosixPath("/" + item.lstrip("/")) for item in paths}) != len(paths):
+            raise ValueError("Routing policy paths must be distinct")
     return normalized
 
 

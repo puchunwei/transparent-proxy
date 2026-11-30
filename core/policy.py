@@ -78,3 +78,10 @@ def record(current_hash, allowed_hash, seconds, now=None):
              "deadline": now + seconds, "source_hashes": hashes}
     validate(value, allowed_hash, now)
     return value
+
+
+def publish(path, current, allowed, seconds):
+    from tproxy.runtime import atomic
+    value = record(current, allowed, seconds)
+    atomic(Path(path), value)
+    return value

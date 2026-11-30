@@ -6,8 +6,12 @@ import itertools
 import json
 import os
 import re
+import shlex
+import signal
 import stat
+import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 from core.config import SELECTOR
@@ -275,3 +279,143 @@ def edit(device, action, name, entries):
     check_dns(parse(data), device)
     _write(staged, data)
     return {"pending": True}
+
+
+class PublishSystem:
+    """Live operations used inside the CLI's operator lock."""
+    def __init__(self, rt):
+        self.rt = rt
+
+    def validate(self, runtime):
+        from core.worker import backend_binary, core_command
+        argv, env = core_command(self.rt, backend_binary())
+        argv.insert(argv.index("-config"), "-test")
+        try:
+            result = subprocess.run(argv, input=json.dumps(runtime).encode(), env=env, timeout=30,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            raise ValueError("Xray rejected the candidate configuration") from None
+        if result.returncode:
+            raise ValueError("Xray rejected the candidate configuration")
+
+    def capture(self):
+        from core.state import Trial
+        ledger = Trial.live(self.rt.state, None, self.rt.identity["boot_id"])
+        record = ledger.read()
+        if record and record["phase"] in ("trial", "arming"):
+            raise ValueError("Use commit or off before publishing rules")
+        status = self.rt.status()
+        if record is None:
+            if any(status[k] for k in ("capture_active", "transaction", "table_present", "policy_present")):
+                raise ValueError("Capture ownership is uncertain")
+            return None
+        if (not ledger.current(record) or record["device"] != self.rt.device or not record["capture"]
+                or not status["capture_active"] or status["transaction"] != record["capture"]
+                or json.loads(self.rt.meta.read_bytes())["signatures"] != self.rt.signatures()):
+            raise ValueError("Capture differs from its committed authorization")
+        return record["capture"]
+
+    def restart(self, timeout=60):
+        from core.worker import BACKEND
+        self.rt.cmd("systemctl", "restart", BACKEND, timeout=timeout)
+
+    def verify(self, capture, local, timeout=30):
+        from core.worker import BACKEND, System
+        from tproxy.health import probe
+        # Bound the entire synchronous check, including all status subprocesses and probes.
+        def expired(*_):
+            raise RuntimeError("Backend verification timed out")
+        previous = signal.signal(signal.SIGALRM, expired)
+        signal.setitimer(signal.ITIMER_REAL, timeout)
+        try:
+            while True:
+                info = System(self.rt).info(BACKEND)
+                if info["ActiveState"] == "active" and self.rt.backend_owns_listeners(info.get("MainPID", "0")):
+                    status = self.rt.status()
+                    if status["capture_active"] and status["transaction"] == capture:
+                        break
+                time.sleep(.2)
+            if local and not all(probe(self.rt.bin["curl"], url)["ok"]
+                                 for url in self.rt.device.get("checks", {}).get("local", [])):
+                raise ValueError("Local checks failed")
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+
+    @staticmethod
+    def check(argv, timeout):
+        result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, timeout=timeout)
+        if result.returncode:
+            raise ValueError("Site check failed")
+
+
+def apply(rt, ops, *, seconds=120, dry_run=False, check=None, check_timeout=120):
+    """Caller holds operator_lock from installed-device lookup through pending cleanup."""
+    from core import policy
+    from platforms.linux.controller import render_config
+    path = rules_path(rt.device)
+    staged, previous = sibling(path, ".pending"), sibling(path, ".previous")
+    window = Path(rt.device["policy_update_file"])
+    check_parent(path)
+    check_parent(window)
+    if not 10 <= seconds <= policy.MAX_WINDOW or check_timeout <= 0:
+        raise ValueError("Invalid publication timeout")
+    argv = shlex.split(check) if check is not None else None
+    if argv == []:
+        raise ValueError("Expected a check command")
+    active, candidate = read_installed(path), read_installed(staged)
+    if candidate is None:
+        raise ValueError("No pending routing rules")
+    raw = rt.source_bytes()
+    merged, _ = with_policy(json.loads(raw), candidate, rt.device)
+    ops.validate(render_config(merged, rt.device))
+    changes = difference(_parsed(active), parse(candidate))
+    if dry_run:
+        return dict(validated=True, pending=True, **changes)
+    capture = ops.capture()
+    if (raw != rt.source_bytes() or active != read_installed(path) or candidate != read_installed(staged)):
+        raise ValueError("Publication inputs changed during validation")
+    if capture is None:
+        _write(path, candidate)
+        _remove(staged)
+        return {"applied": True, "restarted": False}
+    old, new = (effective_digest(raw, data) for data in (active, candidate))
+    record = policy.publish(window, old, new, seconds)
+    # Keep part of the caller's window available for a second core start.
+    forward_deadline = time.monotonic() + seconds - min(60, seconds / 3)
+    def budget(limit):
+        left = min(limit, forward_deadline - time.monotonic())
+        if left <= 0:
+            raise ValueError("Publication verification budget expired")
+        return left
+    if active is None:
+        _remove(previous)
+    else:
+        _write(previous, active)
+    try:
+        _write(path, candidate)
+        ops.restart(timeout=budget(60))
+        ops.verify(capture, True, timeout=budget(30))
+        if argv:
+            ops.check(argv, budget(check_timeout))
+        budget(1)
+    except (Exception, KeyboardInterrupt):
+        rolled_back = False
+        try:
+            # Never overwrite an operator's intervening replacement or renew a window.
+            if (json.loads(window.read_bytes()) != record or raw != rt.source_bytes()
+                    or read_installed(path) not in (active, candidate)):
+                raise ValueError("Rollback inputs changed")
+            if active is None:
+                _remove(path)
+            else:
+                _write(path, active)
+            ops.restart()
+            ops.verify(capture, False)
+            rolled_back = True
+        except (Exception, KeyboardInterrupt):
+            pass
+        return {"applied": False, "rolled_back": rolled_back, "reason": "Routing policy publication failed"}
+    _remove(staged)
+    return dict(applied=True, restarted=True, transaction=record["transaction"], **changes)
