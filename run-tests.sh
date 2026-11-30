@@ -66,15 +66,15 @@ if result.testsRun != int(expected):
     export TPROXY_V1_RESOLVER=10.76.45.53 TPROXY_V1_SUFFIX=corp.example.test
     unset NOTIFY_SOCKET
     run_suite tests 30
-    run_suite platforms/linux/guard 144
+    run_suite platforms/linux/guard 146
     run_suite platforms/linux 57
     run_suite core/observe 11
     run_suite platforms/linux/gateway 12
     run_suite compat_tests 27
     run_suite review_tests 181
 )
-echo '462 public tests OK'
+echo '464 public tests OK'
 if [ "$parity" = 1 ]; then
     run_suite tests 4 --parity
-    echo '462 + 4 OK'
+    echo '464 + 4 OK'
 fi

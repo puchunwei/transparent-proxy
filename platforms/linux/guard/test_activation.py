@@ -296,7 +296,15 @@ class ActivationTests(unittest.TestCase):
             activation.transition(self.path, "txn-a", "revoked")
         self.assertEqual(self.path.read_bytes(), before)
 
+    def test_owner_option_must_match_filesystem_root(self):
+        def mapped(path):
+            return owned_by(self.real_lstat(path), 1234 if Path(path) == Path("/") else 0)
+        with patch.object(os, "stat", return_value=mapped("/")), patch.object(os, "lstat", side_effect=mapped):
+            activation.validate_path(self.directory, 1234)
+            self.denied(activation.validate_path, self.directory, 505)
+
     def test_root_505_exception_does_not_extend_to_other_ancestors(self):
+        self.stack.enter_context(patch.object(os, "stat", return_value=owned_by(self.real_lstat("/"), 505)))
         def root_mapped(p, **kwargs):
             return owned_by(self.real_lstat(p, **kwargs), 505 if Path(p) == Path("/") else 0)
         with patch.object(activation.os, "lstat", side_effect=root_mapped):

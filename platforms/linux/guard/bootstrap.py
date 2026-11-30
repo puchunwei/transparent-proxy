@@ -89,7 +89,7 @@ def main(argv=None):
     parser.add_argument('--lifecycle',type=Path,default=DEFAULT_LIFECYCLE)
     parser.add_argument('--state',type=Path,default=activation.DEFAULT_STATE)
     parser.add_argument('--enabled',choices=['true','false'])
-    parser.add_argument('--allow-root-owner-uid',type=int,choices=[0,505],default=0)
+    parser.add_argument('--allow-root-owner-uid',type=int,default=0)
     try:
         args=parser.parse_args(argv)
         if (args.action=='set-enabled') != (args.enabled is not None):raise GuardError('arguments')

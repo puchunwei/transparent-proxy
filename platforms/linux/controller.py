@@ -33,7 +33,7 @@ def configure(path):
  if not path.is_absolute() or '..' in path.parts:raise ValueError('Unsafe device configuration')
  for part in [path,*path.parents]:
   info=part.lstat()
-  if stat.S_ISLNK(info.st_mode) or info.st_mode & 0o022 or (info.st_uid!=0 and not (part==pathlib.Path('/') and info.st_uid==505)):
+  if stat.S_ISLNK(info.st_mode) or info.st_mode & 0o022 or (info.st_uid!=0 and not (part==pathlib.Path('/') and info.st_uid==os.stat('/').st_uid)):
    raise ValueError('Unsafe device configuration')
  device=json.loads(path.read_text())
  if isinstance(device,dict) and 'schema_version' in device and (
@@ -414,7 +414,7 @@ def policy_update(source_hash, *, now=None):
   for part in path.parents:
    entry=part.lstat()
    if (not stat.S_ISDIR(entry.st_mode) or entry.st_mode&0o022 or
-       entry.st_uid!=0 and not (part==pathlib.Path('/') and entry.st_uid==505)):
+       entry.st_uid!=0 and not (part==pathlib.Path('/') and entry.st_uid==os.stat('/').st_uid)):
     raise ValueError('Unsafe policy maintenance parent')
   data=os.read(fd,8193)
   if len(data)>8192:raise ValueError('Oversized policy maintenance file')

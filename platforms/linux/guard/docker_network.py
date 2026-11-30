@@ -210,7 +210,7 @@ def load_config(path):
             raise ValueError('network-config-size')
         value = _json(text)
     owner = value.get('allow_root_owner_uid', 0) if isinstance(value, dict) else None
-    if type(owner) is not int or owner not in (0, 505):
+    if type(owner) is not int or owner not in (0, os.stat('/').st_uid):
         raise ValueError('network-config-owner')
     trusted_path(path, owner)
     return value

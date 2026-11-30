@@ -199,18 +199,40 @@ class NetworkTests(unittest.TestCase):
         import tempfile
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)/'settings.json'
-            value = {**self.settings(), 'allow_root_owner_uid': 505}
+            owner = os.stat('/').st_uid
+            value = {**self.settings(), 'allow_root_owner_uid': owner}
             path.write_text(json.dumps(value))
             path.chmod(0o600)
             with self.assertRaises(GuardError): self.module.load_config(path)
             info = list(path.stat()); info[4] = 0
             with patch.object(self.module.os, 'fstat', return_value=os.stat_result(info)), patch.object(self.module, 'trusted_path') as trust:
                 self.assertEqual(self.module.load_config(path), value)
-                trust.assert_called_once_with(path, 505)
+                trust.assert_called_once_with(path, owner)
             with patch.object(self.module.os, 'fstat', return_value=os.stat_result(info)), patch.object(self.module, 'trusted_path', side_effect=GuardError('unsafe-path')):
                 with self.assertRaises(GuardError): self.module.load_config(path)
             link = Path(directory)/'link.json'; link.symlink_to(path)
             with self.assertRaises(OSError): self.module.load_config(link)
+
+    def test_config_owner_must_match_the_filesystem_root(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'settings.json'
+            path.touch(mode=0o600)
+            info = list(path.stat())
+            info[4] = 0
+            leaf = os.stat_result(info)
+            info[4] = 1234
+            with patch.object(os, 'fstat', return_value=leaf), patch.object(os, 'stat', return_value=os.stat_result(info)), \
+                    patch.object(self.module, 'trusted_path') as trust:
+                for owner in (1234, 505):
+                    value = {'allow_root_owner_uid': owner}
+                    path.write_text(json.dumps(value))
+                    if owner == 1234:
+                        self.assertEqual(self.module.load_config(path), value)
+                    else:
+                        with self.assertRaisesRegex(ValueError, '^network-config-owner$'):
+                            self.module.load_config(path)
+                trust.assert_called_once_with(path, 1234)
 
 
 if __name__ == '__main__': unittest.main()

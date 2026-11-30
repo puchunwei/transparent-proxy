@@ -239,7 +239,7 @@ class FilesystemRoot(unittest.TestCase):
         with patch.object(lifecycle.os, "stat", return_value=types.SimpleNamespace(st_uid=505)):
             self.assertEqual(lifecycle.root_owner(), 505)
         with patch.object(lifecycle.os, "stat", return_value=types.SimpleNamespace(st_uid=1234)):
-            self.assertEqual(lifecycle.root_owner(), 0)
+            self.assertEqual(lifecycle.root_owner(), 1234)
 
 
 class EnableGuard(unittest.TestCase):

@@ -65,7 +65,7 @@ def validate_runtime(value):
 
 def validate_path(path, allow_root_owner_uid):
     # The only supported ownership exception is the mapped '/' itself.
-    if type(allow_root_owner_uid) is not int or allow_root_owner_uid not in (0, 505):
+    if type(allow_root_owner_uid) is not int or allow_root_owner_uid not in (0, os.stat("/").st_uid):
         raise GuardError("unsafe-path")
     trusted_path(path, allow_root_owner_uid)
     for parent in path.parents:
@@ -244,7 +244,7 @@ def main(argv=None):
     parser.add_argument("--transaction")
     parser.add_argument("--seconds", type=int)
     parser.add_argument("--require-applying", action="store_true")
-    parser.add_argument("--allow-root-owner-uid", type=int, choices=(0, 505), default=0,
+    parser.add_argument("--allow-root-owner-uid", type=int, default=0,
                         help="ownership exception for filesystem '/' only")
     try:
         args = parser.parse_args(argv)

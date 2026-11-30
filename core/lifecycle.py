@@ -28,9 +28,8 @@ PYTHON = "/usr/bin/python3"
 
 
 def root_owner():
-    """The guard accepts '/' owned by root or by the one mapped owner it knows; pass what this host has."""
-    owner = os.stat("/").st_uid
-    return owner if owner in (0, 505) else 0
+    """Pass the filesystem root's actual owner to the guard."""
+    return os.stat("/").st_uid
 
 
 def guard():
