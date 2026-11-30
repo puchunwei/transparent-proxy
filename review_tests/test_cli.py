@@ -1,6 +1,8 @@
 import contextlib
 import io
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -103,6 +105,53 @@ class PublicCLI(unittest.TestCase):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             result = cli.main([str(x) for x in args])
         return result, out.getvalue(), err.getvalue()
+
+    def test_missing_render_config_reports_its_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "missing.json"
+            code, out, err = self.invoke("render", "--config", path)
+            self.assertEqual((code, out), (1, ""))
+            self.assertIn("FileNotFoundError", err)
+            self.assertIn(str(path), err)
+
+    def test_unknown_device_field_reports_validation_reason(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "device.json"
+            path.write_text(json.dumps({"schema_version": 2, "backend": "direct", "extra": 1}))
+            self.assertIn("ValueError: Unknown or missing device field", self.invoke("render", "--config", path)[2])
+
+    def test_foreign_errors_do_not_echo_values(self):
+        from tproxy.config import describe
+        self.assertEqual(describe(KeyError("secret-key")), "KeyError")
+        error = UnicodeDecodeError("utf8", b"x", 0, 1, "secret-key")
+        self.assertEqual(describe(error), "UnicodeDecodeError")
+
+    def test_operator_error_is_one_bounded_printable_line(self):
+        from tproxy.config import Error, describe
+        self.assertEqual(describe(Error("a\nb\x1bc")), "Error: a b c")
+        self.assertLessEqual(len(describe(Error("a" * 500))), 300)
+
+    def test_missing_argument_names_the_option(self):
+        code, out, err = self.invoke("up", "--trial")
+        self.assertEqual((code, out), (2, ""))
+        self.assertTrue(err.startswith("tproxy: invalid arguments:"))
+        self.assertIn("--trial", err)
+
+    def test_invalid_network_does_not_print_the_config_value(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "device.json"
+            device = {"schema_version": 2, "backend": "direct", "exclusions": {"networks": ["secret-key"]}}
+            path.write_text(json.dumps(device))
+            code, out, err = self.invoke("render", "--config", path)
+            self.assertEqual((code, out), (1, ""))
+            self.assertNotIn("secret-key", err)
+
+    def test_worker_command_diagnostics_only_name_known_actions(self):
+        for args, label in ((["expire", "secret-key"], "expire"), (["secret-key"], "unknown")):
+            result = subprocess.run([sys.executable, "-B", worker.__file__, *args], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(f"tproxy worker {label}: rejected: Error: Invalid worker command", result.stderr)
+            self.assertNotIn("secret-key", result.stderr)
 
     def test_init_render_diff_use_only_specified_files(self):
         with tempfile.TemporaryDirectory() as tmp:

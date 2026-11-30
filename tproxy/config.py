@@ -41,6 +41,21 @@ SPECIAL = ['0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8',
 class Error(RuntimeError):
     pass
 
+def describe(error):
+    """Return one bounded diagnostic without quoting input from a decoder."""
+    name = type(error).__name__
+    shown = isinstance(error, (Error, OSError))
+    if type(error) is ValueError:
+        # int(), ipaddress and other parsers can put the original value in their
+        # exception. Only publish a literal message from the raising function.
+        origin = error.__traceback__
+        while origin and origin.tb_next:
+            origin = origin.tb_next
+        shown = origin and len(error.args) == 1 and error.args[0] in origin.tb_frame.f_code.co_consts
+    text = name + ": " + str(error) if shown else name
+    printable = "".join(char if char.isprintable() else " " for char in text)
+    return " ".join(printable.split())[:300]
+
 def identifier(value, label):
     if not isinstance(value, str) or not value or len(value) > 64 or not value.replace('_', '').isalnum() or not value[0].isalpha() or not value.isascii():
         raise Error('Invalid '+label)
@@ -68,7 +83,7 @@ def validate(data):
         raise Error('Deployment config must be an object')
     unknown = set(data)-set(DEFAULTS)
     if unknown:
-        raise Error('Unknown config fields: '+', '.join(sorted(unknown)))
+        raise Error('Unknown config fields')
     c = dict(DEFAULTS, **data)
     if type(c['schema_version']) is not int or c['schema_version'] != 1:
         raise Error('Unsupported schema_version')

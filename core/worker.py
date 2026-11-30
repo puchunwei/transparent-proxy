@@ -17,7 +17,7 @@ if __name__ == "__main__" and not __package__:
 from core import lifecycle
 from core.config import GATE_MARKS, direct_source, validate_v2
 from core.state import Trial
-from tproxy.config import DEFAULTS, Error, safe_executable, safe_file
+from tproxy.config import DEFAULTS, Error, describe, safe_executable, safe_file
 from tproxy.runtime import Runtime, atomic, number, owns
 
 DEVICE = Path("/etc/transparent-proxy/device.json")
@@ -517,13 +517,15 @@ def run_worker(action):
 
 
 if __name__ == "__main__":
+    commands = {"gate", "network", "bootstrap", "boot", "observe", "cleanup", "backend", "run", "expire"}
+    action = sys.argv[1] if sys.argv[1:2] and sys.argv[1] in commands else "unknown"
     try:
-        if len(sys.argv) == 3 and sys.argv[1] == "expire" and re.fullmatch("[0-9a-f]{32}", sys.argv[2]):
+        if len(sys.argv) == 3 and action == "expire" and re.fullmatch("[0-9a-f]{32}", sys.argv[2]):
             operate("expire", transaction=sys.argv[2])
-        elif len(sys.argv) == 2:
-            run_worker(sys.argv[1])
+        elif len(sys.argv) == 2 and action not in ("unknown", "expire"):
+            run_worker(action)
         else:
             raise Error("Invalid worker command")
-    except (Error, OSError, RuntimeError, ValueError, KeyError, TypeError):
-        print("tproxy worker rejected the operation", file=sys.stderr)
+    except (Error, OSError, RuntimeError, ValueError, KeyError, TypeError) as error:
+        print(f"tproxy worker {action}: rejected: {describe(error)}", file=sys.stderr)
         raise SystemExit(1)

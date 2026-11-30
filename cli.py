@@ -12,13 +12,23 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 
 from core.config import direct_source, minimal_device, validate_v2
+from tproxy.config import describe
 
 DEFAULT_DEVICE = Path("etc/transparent-proxy/device.json")
 
 
 class SafeParser(argparse.ArgumentParser):
     def error(self, message):
-        raise ValueError("Invalid arguments")
+        # argparse includes the supplied value for unknown options and bad choices.
+        if message.startswith("unrecognized arguments:"):
+            message = "unrecognized arguments"
+        elif not message.startswith("the following arguments are required:"):
+            arg, _, detail = message.partition(": ")
+            if not re.fullmatch(r"argument [\w/-]+", arg):
+                message = "invalid argument"
+            elif detail != "expected one argument":
+                message = arg + ": invalid value or combination"
+        raise ValueError(message)
 
 
 def canonical(value):
@@ -152,8 +162,8 @@ def duration(value):
 def main(argv=None):
     try:
         args = parser().parse_args(argv)
-    except ValueError:
-        print("Invalid tproxy arguments. See tproxy --help.", file=sys.stderr)
+    except ValueError as error:
+        print(f"tproxy: invalid arguments: {error}"[:300], file=sys.stderr)
         return 2
     try:
         prefix = getattr(args, "prefix", Path("/"))
@@ -238,9 +248,10 @@ def main(argv=None):
             info = operate(args.action, path, seconds)
         print(canonical(info))
         return 0
-    except (OSError, RuntimeError, ValueError, TypeError, KeyError, IndexError, AttributeError, RecursionError):
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, IndexError, AttributeError, RecursionError) as error:
         # Source configurations and subprocess diagnostics can contain authentication material.
-        print(f"tproxy {args.action}: rejected; verify configuration, ownership and prerequisites", file=sys.stderr)
+        # runtime.execute never includes subprocess output in an exception.
+        print(f"tproxy {args.action}: rejected: {describe(error)}", file=sys.stderr)
         return 1
 
 
