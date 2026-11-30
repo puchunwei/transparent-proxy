@@ -227,6 +227,42 @@ class Worker(unittest.TestCase):
         self.assertEqual([row["tag"] for row in runtime["outbounds"]], ["proxy", "direct"])
         self.assertIsNone(self.rt.drift())
 
+    def test_rules_participate_in_drift_maintenance_and_runtime(self):
+        from core import rules
+        path = self.root / "rules"
+        self.device["rules_file"] = str(path)
+        self.device_path.write_text(json.dumps(self.device))
+        self.rt = worker.Capture(self.device)
+        with patch("core.rules.safe_file"):
+            self.rt.prepare_backend()
+            old = self.rt.signatures()["source"]
+            self.assertEqual(old, hashlib.sha256(self.source.read_bytes()).hexdigest())
+            data = b'{"version":1,"direct":["domain:example.cn"]}'
+            new = rules.effective_digest(self.source.read_bytes(), data)
+            path.write_bytes(data)
+            with self.assertRaisesRegex(Error, "changed"):
+                self.rt.drift()
+            path.unlink()
+            with patch.object(cli, "DEFAULT_DEVICE", self.device_path), patch.object(os, "geteuid", return_value=0):
+                record = cli.maintenance(self.device_path, new, 120)
+            path.write_bytes(data)
+            self.assertEqual(record["source_hashes"], [old, new])
+            reader = policy.read
+            with patch.object(policy, "read", side_effect=lambda p, h: reader(p, h, owner=os.getuid())):
+                self.assertEqual(self.rt.drift(), record["transaction"])
+            self.rt.prepare_backend()
+            self.assertIn("domain:example.cn", (self.rt.state / "runtime.json").read_text())
+            self.assertEqual(self.rt.source()["routing"]["rules"][0]["domain"], ["domain:example.cn"])
+
+    def test_signatures_reject_unsafe_rules(self):
+        path = self.root / "rules"
+        self.rt.device["rules_file"] = str(path)
+        path.write_text('{"version":1}')
+        with patch("core.rules.safe_file", side_effect=Error("unsafe owner or mode")) as check:
+            with self.assertRaisesRegex(ValueError, "^Unsafe routing rules file$"):
+                self.rt.signatures()
+            check.assert_called_once_with(path)
+
     def test_live_restart_uses_separate_lock_and_authorizes_both_sources(self):
         self.rt.secure = False
         self.rt.prepare_backend()

@@ -14,7 +14,7 @@ from pathlib import Path
 if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from core import lifecycle
+from core import lifecycle, rules
 from core.config import GATE_MARKS, direct_source, validate_v2
 from core.state import Trial
 from tproxy.config import DEFAULTS, Error, describe, safe_executable, safe_file
@@ -71,13 +71,15 @@ class Capture(Runtime):
         return path.read_bytes()
 
     def source(self):
-        return json.loads(self.source_bytes()) if self.device["backend"] == "xray" else direct_source()
+        if self.device["backend"] != "xray":
+            return direct_source()
+        return rules.with_policy(json.loads(self.source_bytes()), rules.installed_rules(self.device), self.device)[0]
 
     def signatures(self):
         safe_file(self.path, private=True)
         result = {"device": hashlib.sha256(self.path.read_bytes()).hexdigest()}
         if self.device["backend"] == "xray":
-            result["source"] = hashlib.sha256(self.source_bytes()).hexdigest()
+            result["source"] = rules.installed_digest(self.device, self.source_bytes())
         return result
 
     def drift(self):
@@ -191,8 +193,9 @@ class Capture(Runtime):
         signatures = {"device": hashlib.sha256(device_bytes).hexdigest()}
         if self.device["backend"] == "xray":
             raw = self.source_bytes()
-            signatures["source"] = hashlib.sha256(raw).hexdigest()
-            source = json.loads(raw)
+            rule_bytes = rules.installed_rules(self.device)
+            signatures["source"] = rules.effective_digest(raw, rule_bytes)
+            source, _ = rules.with_policy(json.loads(raw), rule_bytes, self.device)
         else:
             source = direct_source()
         if validate:

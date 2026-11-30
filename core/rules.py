@@ -5,8 +5,10 @@ import ipaddress
 import itertools
 import json
 import re
+from pathlib import Path
 
 from core.config import SELECTOR
+from tproxy.config import Error, safe_file
 
 LISTS = ("direct", "proxy", "block")
 LIMIT = 2**20
@@ -136,3 +138,33 @@ def effective_digest(source_bytes, rules_bytes):
         return source_hash
     rules_hash = hashlib.sha256(rules_bytes).hexdigest()
     return hashlib.sha256(b"tproxy-effective-source-v1\0" + source_hash.encode() + b"\0" + rules_hash.encode()).hexdigest()
+
+
+def read_file(path, installed=False):
+    path = Path(path)
+    try:
+        if installed:
+            safe_file(path)
+        with path.open("rb") as stream:
+            return stream.read(LIMIT + 1)
+    except FileNotFoundError:
+        return None
+    except (Error, OSError):
+        raise ValueError("Unsafe routing rules file") from None
+
+
+def read_installed(path):
+    data = read_file(path, installed=True)
+    if data is not None:
+        parse(data)
+    return data
+
+
+def installed_rules(device):
+    return read_installed(device["rules_file"]) if "rules_file" in device else None
+
+
+def installed_digest(device, source_bytes=None):
+    if source_bytes is None:
+        source_bytes = Path(device["source_config"]).read_bytes()
+    return effective_digest(source_bytes, installed_rules(device))

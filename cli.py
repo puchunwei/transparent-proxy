@@ -52,13 +52,9 @@ def render(device, source_path=None, rules_path=None):
         source = json.loads(Path(source_path or device["source_config"]).read_bytes())
     if version == 2 and (rules_path is not None or "rules_file" in device):
         from core import rules
-        try:
-            with Path(rules_path or device["rules_file"]).open("rb") as stream:
-                data = stream.read(rules.LIMIT + 1)
-        except FileNotFoundError:
-            if rules_path is not None:
-                raise ValueError("Specified rules file is missing") from None
-            data = None
+        data = rules.read_file(rules_path or device["rules_file"])
+        if data is None and rules_path is not None:
+            raise ValueError("Specified rules file is missing")
         source, _ = rules.with_policy(source, data, device)
     backend = controller.render_config(source, device)
     nft = render_nft.render(device)
@@ -80,14 +76,14 @@ def write_new(path, data):
 
 def maintenance(path, allowed, seconds):
     """Authorize one bounded switch of the xray source; the record is root-owned and private."""
-    from core import policy
+    from core import policy, rules
     from tproxy.runtime import atomic
     if os.geteuid() != 0 or path != Path("/") / DEFAULT_DEVICE:
         raise ValueError("Maintenance requires root and the installed configuration")
     device = validate_v2(json.loads(path.read_bytes()))
     if "policy_update_file" not in device:
         raise ValueError("The device has no policy_update_file")
-    current = hashlib.sha256(Path(device["source_config"]).read_bytes()).hexdigest()
+    current = rules.installed_digest(device)
     if not re.fullmatch("[0-9a-f]{64}", allowed):
         raise ValueError("Expected a SHA-256 digest")
     record = policy.record(current, allowed, seconds)
