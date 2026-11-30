@@ -38,6 +38,8 @@
 
 ## 跨模块边界
 
+`core/rules.py` 的规则处理不依赖 guard 和升级器。没有规则文件时，有效摘要等于源文件的 SHA-256。
+
 `lifecycle.guard()` 加载 guard 的 `bootstrap` 和 `activation`。出口锁和 Docker 网络分别通过子进程运行 guard 下的 `host_lock.py` 和 `docker_network.py`。独立网关入口与运行时在 `platforms/linux/gateway/`，在线 worker 的 `supported()` 将网关目的地限定为离线渲染。
 
 升级器的 `MANAGER` 固定为 `core/__init__.py`、`core/installation.py`、`core/upgrade.py` 和 `core/release.py`。这四个文件必须能跨版本运行，不能引入新的模块依赖。升级器在子进程中执行 `OPERATIONS`，使用当时安装的库，切换和回退各自调用对应版本的实现。

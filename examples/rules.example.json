@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "direct": ["domain:example.cn", "10.23.0.0/16"],
+  "proxy": ["full:api.example.cn", "198.51.100.12"],
+  "block": ["full:ads.example.test"]
+}

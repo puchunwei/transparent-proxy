@@ -31,6 +31,7 @@
 | `listeners.preserve_source_inbounds` | 仅用于 `xray` 后端。保留源配置中的 HTTP 和 SOCKS 入站，与透明监听同时运行 |
 | `audit.expected_exit_ip`、`audit.trace_url` | 被截流流量预期使用的公网 IPv4 出口，以及返回 `ip=ADDRESS` 行的 HTTPS 地址。截流监督进程每分钟采样一次，结果写入 `audit.json` |
 | `policy_update_file` | 仅用于 `xray` 后端。指定由 `tproxy maintenance` 写入的维护记录绝对路径，该文件必须归 root 所有，权限为 `0600` |
+| `rules_file` | 可选的独立路由规则文件绝对路径，适用于配置了 `policy_update_file` 的 v2 Xray 设备。[格式与发布](docs/rules.md) |
 
 `split` 和 `fake` 使用 `geoip:private`，须安装 Xray 地理数据文件。核心以 `capture.exclude_uid` 和 `capture.exclude_gid` 指定的身份运行，仅持有 `CAP_NET_ADMIN`、`CAP_NET_RAW` 和 `CAP_NET_BIND_SERVICE`。它从标准输入读取配置，渲染文件仅对 root 可读。DNS 转发会放行该身份的请求，使核心还原 FakeDNS 域名后可以查询真实解析器。请选择没有其他进程使用的 ID。校验器会拒绝未知字段，以及所选 DNS 模式用不到的字段。[默认值](core/config.py) · [直连示例](examples/device.v2.minimal.json) · [主机 DNS 示例](examples/device.v2.host-dns.json) · [网关示例](examples/device.v2.gateway.json)
 
@@ -41,6 +42,8 @@
 对于 `backend: xray`，`source_config` 指向运维人员的 Xray 配置。文件须归 root 所有、权限为 `0600`，其中含有节点凭据，应保存在仓库外。试运行根据它生成运行配置，加入透明监听，并为每个出站打标。源配置或设备配置发生变化会触发撤销截流。
 
 在接管期间切换源配置，先设置 `policy_update_file` 并执行 `tproxy maintenance --allow NEW_SOURCE_SHA256 --seconds 120`。在窗口内原子替换源文件，重启 `tproxy-core.service`。核心会核对接管事务，要求维护窗口同时授权原先准备好的源配置摘要和替换后的摘要。需要回退时，在这两个摘要仍有效的窗口内恢复原配置并重启核心。窗口结束后，监听、源配置和本地健康检查按常规条件决定截流租约是否续期。每次重启核心后都要验证真实流量路径。
+
+启用独立规则文件后，维护记录授权的是源文件和规则文件的组合摘要。日常规则变更请使用 `tproxy rule apply`，由工具计算摘要并验证发布结果。[规则发布](docs/rules.md)
 
 ## 开机启动、出口锁与 Docker 网络
 

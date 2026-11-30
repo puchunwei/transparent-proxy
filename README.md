@@ -25,4 +25,4 @@ python3 cli.py render --config examples/device.v2.minimal.json --format backend
 
 试运行默认持续十分钟。确认连通性后，执行 `tproxy commit` 将本次接管保留到本次开机结束，再执行 `tproxy enable` 让已验证的设备配置随系统启动。`tproxy off` 会清理本工具持有的截流资源。[快速入门](docs/quickstart.md) · [兼容性记录](docs/compatibility.md)
 
-[配置](CONFIGURATION.md) · [设计](DESIGN.md) · [测试](TESTING.md) · [安全](SECURITY.md) · [故障排查](docs/troubleshooting.md) · [迁移](docs/migration.md)
+[配置](CONFIGURATION.md) · [规则](docs/rules.md) · [设计](DESIGN.md) · [测试](TESTING.md) · [安全](SECURITY.md) · [故障排查](docs/troubleshooting.md) · [迁移](docs/migration.md)

@@ -37,12 +37,14 @@ docs/deploy-host.md
 docs/migration.md
 docs/public-files.txt
 docs/quickstart.md
+docs/rules.md
 docs/superpowers/specs/2026-11-29-release-upgrade-design.md
 docs/troubleshooting.md
 examples/device.v2.gateway.json
 examples/device.v2.host-dns.json
 examples/device.v2.minimal.json
 examples/device.v2.private-host.json
+examples/rules.example.json
 install.py
 install.sh
 platforms/__init__.py
