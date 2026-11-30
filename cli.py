@@ -35,13 +35,10 @@ def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-def render(device, source_path=None, rules_path=None):
-    from platforms.linux import controller, render_nft
+def routing_source(device, source_path, rules_path, *, pending=False, installed=False):
     version = device.get("schema_version", 1)
     if type(version) is not int or version not in (1, 2):
         raise ValueError("Unsupported device version")
-    if version == 2:
-        device = validate_v2(device)
     if rules_path is not None and (version != 2 or device["backend"] != "xray"):
         raise ValueError("Routing rules apply to the xray backend")
     if version == 2 and device["backend"] == "direct":
@@ -49,13 +46,29 @@ def render(device, source_path=None, rules_path=None):
             raise ValueError("Direct backend generates its source")
         source = direct_source()
     else:
-        source = json.loads(Path(source_path or device["source_config"]).read_bytes())
+        path = Path(source_path or device["source_config"])
+        if installed:
+            from tproxy.config import safe_file
+            safe_file(path, private=True)
+        source = json.loads(path.read_bytes())
     if version == 2 and (rules_path is not None or "rules_file" in device):
         from core import rules
-        data = rules.read_file(rules_path or device["rules_file"])
-        if data is None and rules_path is not None:
+        path = Path(rules_path or device["rules_file"])
+        data = rules.read_file(rules.sibling(path, ".pending") if pending else path, installed)
+        if data is None and (rules_path is not None or pending):
             raise ValueError("Specified rules file is missing")
-        source, _ = rules.with_policy(source, data, device)
+        return rules.with_policy(source, data, device)
+    if pending:
+        raise ValueError("Set rules_file in the device configuration to manage rules")
+    return source, []
+
+
+def render(device, source_path=None, rules_path=None):
+    from platforms.linux import controller, render_nft
+    version = device.get("schema_version", 1)
+    if type(version) is int and version == 2:
+        device = validate_v2(device)
+    source, _ = routing_source(device, source_path, rules_path)
     backend = controller.render_config(source, device)
     nft = render_nft.render(device)
     if version == 2:
@@ -115,6 +128,12 @@ def parser():
                     leaf.add_argument("--check")
                     leaf.add_argument("--check-timeout", type=int, default=120)
                     leaf.add_argument("--dry-run", action="store_true")
+        elif name == "route":
+            leaf = command.add_subparsers(dest="operation", required=True).add_parser("explain", parents=[common])
+            leaf.add_argument("target")
+            leaf.add_argument("--pending", action="store_true")
+            leaf.add_argument("--source", type=Path)
+            leaf.add_argument("--rules", type=Path)
         elif name == "doctor":
             command.add_argument("--dependencies-only", action="store_true")
         elif name == "init":
@@ -243,7 +262,12 @@ def main(argv=None):
                     print("Run tproxy off to restore ordinary networking", file=sys.stderr)
                 return 1
         elif args.action == "route":
-            raise ValueError("Expected a route operation")
+            from core.rules import explain
+            from platforms.linux.controller import render_config
+            live = not (hasattr(args, "config") or args.source or args.rules)
+            device = installed_device(path, prefix) if live else validate_v2(json.loads(path.read_bytes()))
+            source, origins = routing_source(device, args.source, args.rules, installed=live, pending=args.pending)
+            info = explain(args.target, render_config(source, device), origins, len(source.get("routing", {}).get("rules", [])))
         elif args.action == "render":
             data = render(json.loads(path.read_bytes()), args.source, args.rules)
             content = (data["nft"] if args.format == "nft" else

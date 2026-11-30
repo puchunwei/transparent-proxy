@@ -14,7 +14,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from core.config import SELECTOR
+from core.config import LABEL, PRIVATE, SELECTOR
 from tproxy.config import Error, root_controlled, safe_file
 
 LISTS = ("direct", "proxy", "block")
@@ -419,3 +419,74 @@ def apply(rt, ops, *, seconds=120, dry_run=False, check=None, check_timeout=120)
         return {"applied": False, "rolled_back": rolled_back, "reason": "Routing policy publication failed"}
     _remove(staged)
     return dict(applied=True, restarted=True, transaction=record["transaction"], **changes)
+
+
+def _matches(selector, target, address):
+    """Return (matches, uncertain). Asset-backed selectors stay unresolved."""
+    kind, sep, value = selector.partition(":")
+    if address is not None:
+        if selector == "geoip:private":
+            return any(address in network for network in PRIVATE), False
+        if sep:
+            return False, True
+        try:
+            return address in ipaddress.IPv4Network(selector, strict=False), False
+        except ValueError:
+            return False, True
+    if not sep:
+        return selector.lower() in target, False
+    if kind == "regexp":
+        try:
+            return bool(re.search(value, target)), True
+        except (re.error, OverflowError, RecursionError):
+            return False, True
+    value = value.lower()
+    if kind == "domain":
+        return target == value or target.endswith("." + value), False
+    if kind == "full":
+        return target == value, False
+    if kind == "keyword":
+        return value in target, False
+    return False, True
+
+
+def explain(target, runtime, origins, merged_count):
+    try:
+        address = ipaddress.IPv4Address(target)
+    except ValueError:
+        address = None
+        target = target.lower().removesuffix(".")
+        if (not 1 <= len(target) <= 253 or target.rsplit(".", 1)[-1].isdigit()
+                or not all(LABEL.fullmatch(label) for label in target.split("."))):
+            raise ValueError("Expected a domain name or IPv4 address") from None
+    routing = runtime.get("routing", {})
+    rows = routing.get("rules", [])
+    offset = len(rows) - merged_count
+    result = {"target": target, "outbound": runtime["outbounds"][0].get("tag"), "matched": {"origin": "default"},
+              "uncertain": [], "skipped_conditional": []}
+    if routing.get("domainStrategy", "AsIs") != "AsIs":
+        result["note"] = "Offline explanation does not resolve domains for IP rules"
+    for i, row in enumerate(rows):
+        if "inboundTag" in row:
+            continue
+        if (set(row) - {"type", "domain", "ip", "outboundTag"} or "outboundTag" not in row
+                or ("ip" in row and "domain" in row)):
+            result["skipped_conditional"].append(i)
+            continue
+        field = "ip" if address is not None else "domain"
+        for selector in row.get(field, []):
+            match, uncertain = _matches(selector, target, address)
+            if uncertain and (not result["uncertain"] or result["uncertain"][-1] != i):
+                result["uncertain"].append(i)
+            if not match:
+                continue
+            relative = i - offset
+            if relative < 0:
+                matched = {"origin": "runtime", "index": i}
+            elif relative < len(origins):
+                matched = {"origin": "rules", "index": i, "list": origins[relative]["list"], "entry": selector}
+            else:
+                matched = {"origin": "source", "index": i, "source_index": relative - len(origins)}
+            result.update(outbound=row["outboundTag"], matched=matched)
+            return result
+    return result

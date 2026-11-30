@@ -328,3 +328,71 @@ class Publishing(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertEqual(cli.main(["rule", "apply"]), 1)
             self.assertIn("tproxy off", err.getvalue())
+
+
+class Explanation(unittest.TestCase):
+    def explain(self, target, source_rows=(), device=None, strategy="AsIs", **fields):
+        original = source()
+        original["routing"].update(rules=list(source_rows), domainStrategy=strategy)
+        merged, origins = rules.merge(original, policy(**fields))
+        from platforms.linux.controller import render_config
+        runtime = render_config(merged, device or dict(schema_version=2, backend="xray", source_config="/source"))
+        return rules.explain(target, runtime, origins, len(merged["routing"]["rules"]))
+
+    def test_specificity_and_runtime_index(self):
+        from review_tests.test_dns_v2 import resolver_device
+        device = dict(resolver_device(), backend="xray", source_config="/source")
+        value = self.explain("API.EXAMPLE.CN", device=device, proxy=["full:api.example.cn"],
+                             direct=["domain:example.cn"])
+        hit = value["matched"]
+        self.assertEqual((hit["origin"], hit["list"], hit["entry"]), ("rules", "proxy", "full:api.example.cn"))
+        self.assertGreater(hit["index"], 0)
+        pool_ip = device["dns"]["fake_pool"].split("/")[0]
+        self.assertEqual(self.explain(pool_ip, device=device)["matched"]["origin"], "runtime")
+
+    def test_source_and_default_are_redacted(self):
+        rows = [{"inboundTag": ["internal"], "outboundTag": "direct"},
+                {"domain": ["geosite:region"], "outboundTag": "direct"},
+                {"domain": ["keyword:private"], "port": "80", "outboundTag": "direct"},
+                {"domain": ["keyword:site", "hidden.example.test"], "outboundTag": "direct"}]
+        result = self.explain("site.example.test", rows)
+        self.assertEqual(result["matched"], {"origin": "source", "index": 3, "source_index": 3})
+        self.assertEqual(result["outbound"], "direct")
+        self.assertEqual(result["uncertain"], [1])
+        self.assertEqual(result["skipped_conditional"], [2])
+        for secret in ("region", "private", "hidden"):
+            self.assertNotIn(secret, str(result))
+        result = self.explain("example.cn", rows, strategy="IPIfNonMatch")
+        self.assertEqual((result["matched"]["origin"], result["outbound"]), ("default", "proxy"))
+        self.assertIn("note", result)
+
+    def test_ip_and_domain(self):
+        for target, expected in (("10.23.0.1", "geoip:private"), ("192.0.2.4", "192.0.2.0/24"),
+                                 ("api.example.cn", "domain:example.cn")):
+            value = self.explain(target, direct=["geoip:private", "192.0.2.0/24", "domain:example.cn"])
+            self.assertEqual(value["matched"]["entry"], expected)
+        self.assertEqual(self.explain("notexample.cn", direct=["domain:example.cn"])["outbound"], "proxy")
+        for bad in ("::1", "bad target", "192.0.2.999"):
+            with self.assertRaises(ValueError):
+                self.explain(bad)
+
+    def test_offline_uncertainty(self):
+        for selector, match, uncertain in ((r"regexp:^api\.", True, [0]), ("api", True, []),
+                                           ("ext:unknown", False, [0]), ("regexp:[", False, [0])):
+            value = self.explain("api.example.cn", [{"domain": [selector], "outboundTag": "direct"}])
+            self.assertEqual(value["outbound"] == "direct", match)
+            self.assertEqual(value["uncertain"], uncertain)
+        self.assertEqual(self.explain("192.0.2.1", proxy=["geoip:cn"])["uncertain"], [0])
+
+    def test_offline_cli_pending(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            device = root / "device"
+            device.write_text(json.dumps(dict(schema_version=2, backend="xray", source_config="/source")))
+            (root / "source").write_text(json.dumps(source()))
+            (root / "rules.pending").write_bytes(rules.dump(policy(block=["domain:example.cn"])))
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                code = cli.main(["route", "explain", "example.cn", "--pending", "--config", str(device),
+                                 "--source", str(root / "source"), "--rules", str(root / "rules")])
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out.getvalue())["matched"]["list"], "block")
