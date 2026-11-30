@@ -131,7 +131,9 @@ def host_lock(action, protected=False, path=SETTINGS, run=subprocess.run):
     argv += (["--protected-only"] if protected else []) + [action]
     result = run(argv, capture_output=True, text=True, timeout=30)
     if result.returncode:
-        raise RuntimeError("Egress gate " + action + " failed")
+        # Literal messages, so the CLI and worker diagnostics can show them.
+        raise RuntimeError({"apply": "Egress gate apply failed", "remove": "Egress gate remove failed"}.get(
+            action, "Egress gate command failed"))
     return result
 
 

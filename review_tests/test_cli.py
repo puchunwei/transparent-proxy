@@ -153,6 +153,49 @@ class PublicCLI(unittest.TestCase):
             self.assertIn(f"tproxy worker {label}: rejected: Error: Invalid worker command", result.stderr)
             self.assertNotIn("secret-key", result.stderr)
 
+    def test_worker_diagnostic_actions_match_the_dispatcher(self):
+        import ast
+        import inspect
+        tree = ast.parse(inspect.getsource(worker.run_worker))
+        dispatched = {node.comparators[0].value for node in ast.walk(tree)
+                      if isinstance(node, ast.Compare) and isinstance(node.left, ast.Name)
+                      and node.left.id == "action" and isinstance(node.comparators[0], ast.Constant)}
+        self.assertEqual(worker.COMMANDS, dispatched | {"expire"})
+
+    def test_literal_reasons_of_value_and_runtime_subclasses_are_shown(self):
+        from core import installation, lifecycle
+        from tproxy.config import describe
+        try:
+            raise installation.InstallationError("System installation requires root")
+        except installation.InstallationError as error:
+            self.assertEqual(describe(error), "InstallationError: System installation requires root")
+        # assertRaises drops the traceback describe() inspects, so catch directly.
+        for action, expected in (("apply", "Egress gate apply failed"), ("remove", "Egress gate remove failed")):
+            try:
+                lifecycle.host_lock(action, run=lambda *a, **k: SimpleNamespace(returncode=1))
+            except RuntimeError as error:
+                self.assertEqual(describe(error), "RuntimeError: " + expected)
+            else:
+                self.fail("host_lock accepted a failed command")
+
+    def test_formatted_subclass_messages_stay_hidden(self):
+        import ipaddress
+        from tproxy.config import describe
+        secret = "secret-key"
+        for parse in (lambda: json.loads("{" + secret), lambda: ipaddress.IPv4Address(secret),
+                      lambda: ipaddress.ip_network(secret)):
+            try:
+                parse()
+            except ValueError as error:
+                self.assertIsNotNone(error.__traceback__)
+                self.assertEqual(describe(error), type(error).__name__)
+            else:
+                self.fail("parser accepted a secret")
+        try:
+            raise RuntimeError("systemctl " + secret + " failed")
+        except RuntimeError as error:
+            self.assertEqual(describe(error), "RuntimeError")
+
     def test_init_render_diff_use_only_specified_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "device.json"

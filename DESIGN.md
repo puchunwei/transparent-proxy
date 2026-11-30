@@ -32,7 +32,7 @@
 | --- | --- | --- |
 | `tproxy-gate` | `gate` | 本地文件系统就绪后先应用与持久意图匹配的出口锁。Docker 的 drop-in 用 `Wants=` 和 `After=` 将 gate 排在 Docker 前，使出口保护先于容器启动。gate 没有 `ExecStop`，出口锁在 unit 停止后继续生效，由 `disable` 或 `off` 调整。 |
 | `tproxy-network` | `network` | 排在 Docker 和 gate 之后、后端之前。显式代理模式下创建或校验受管 Docker 网络。 |
-| `tproxy-core` | `backend` | 拉起 network，排在网络上线目标、gate 和 network 之后。通过授权检查后，将配置由标准输入传给降权运行的后端。 |
+| `tproxy-core` | `backend` | 拉起 network，排在网络上线目标、gate 和 network 之后。`PartOf=tproxy.service` 使停止或重启截流服务时一并停止后端。通过授权检查后，将配置由标准输入传给降权运行的后端。 |
 | `tproxy` | `run`、`cleanup` | 拉起 core 并排在其后。`run` 验证监听、启动监督并通知就绪，`ExecStopPost` 调用 `cleanup`。使用 `Wants=` 允许在已授权的维护窗口内单独重启后端。 |
 | `tproxy-boot` | `bootstrap`、`boot` | 排在网络上线目标、gate、network 和 Docker 之后。`ExecStartPre` 先准备本次运行身份的授权，`boot` 再检查持久意图和设备摘要，通过后由 `Trial.startup()` 发起截流并验证接管。 |
 
@@ -46,7 +46,7 @@
 
 ## 错误输出
 
-CLI 和 worker 用 `tproxy.config.describe()` 将拒绝原因限制为一行、最多 300 个字符。工具定义的 `Error` 和系统 `OSError` 可显示说明、文件路径或命令退出码。普通 `ValueError` 仅在消息是抛出位置的字符串常量时显示正文。解码错误和其他异常只显示类型。`tproxy.runtime.execute()` 将失败转成命令名与退出码，省略子进程输出。CLI 用固定参数名解释语法错误，worker 只记录已知子命令，省略事务参数。
+CLI 和 worker 用 `tproxy.config.describe()` 将拒绝原因限制为一行、最多 300 个字符。工具定义的 `Error` 和系统 `OSError` 可显示说明、文件路径或命令退出码。`ValueError`、`RuntimeError` 及其子类（如 `InstallationError`）仅在消息是抛出位置的字符串常量时显示正文，运行时拼接的消息只显示类型。Unicode 解码错误和其他异常只显示类型。`tproxy.runtime.execute()` 将失败转成命令名与退出码，省略子进程输出。CLI 用固定参数名解释语法错误。worker 只记录 `COMMANDS` 中的已知子命令，省略事务参数，测试核对该集合与 `run_worker()` 的分派一致。
 
 ## 可信属主
 

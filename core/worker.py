@@ -444,6 +444,10 @@ def rt_device_source(device):
     return device["backend"] == "xray"
 
 
+# Entry-point actions; diagnostics name only these. Keep in step with run_worker().
+COMMANDS = frozenset({"gate", "network", "bootstrap", "boot", "observe", "cleanup", "backend", "run", "expire"})
+
+
 def run_worker(action):
     # Early-boot workers that do not depend on a trial authorization.
     if action == "gate":
@@ -517,8 +521,7 @@ def run_worker(action):
 
 
 if __name__ == "__main__":
-    commands = {"gate", "network", "bootstrap", "boot", "observe", "cleanup", "backend", "run", "expire"}
-    action = sys.argv[1] if sys.argv[1:2] and sys.argv[1] in commands else "unknown"
+    action = sys.argv[1] if sys.argv[1:2] and sys.argv[1] in COMMANDS else "unknown"
     try:
         if len(sys.argv) == 3 and action == "expire" and re.fullmatch("[0-9a-f]{32}", sys.argv[2]):
             operate("expire", transaction=sys.argv[2])

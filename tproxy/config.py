@@ -45,9 +45,9 @@ def describe(error):
     """Return one bounded diagnostic without quoting input from a decoder."""
     name = type(error).__name__
     shown = isinstance(error, (Error, OSError))
-    if type(error) is ValueError:
-        # int(), ipaddress and other parsers can put the original value in their
-        # exception. Only publish a literal message from the raising function.
+    if not shown and isinstance(error, (ValueError, RuntimeError)) and not isinstance(error, UnicodeError):
+        # int(), ipaddress, json and other parsers can put the original value in
+        # their exception. Only publish a literal message from the raising function.
         origin = error.__traceback__
         while origin and origin.tb_next:
             origin = origin.tb_next

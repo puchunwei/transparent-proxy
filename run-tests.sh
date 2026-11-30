@@ -13,7 +13,6 @@ if [ "$parity" = 1 ]; then
 fi
 export PYTHONDONTWRITEBYTECODE=1
 : "${TPROXY_TEST_ARTIFACTS:=${XDG_CACHE_HOME:-$HOME/.cache}/tproxy-test-artifacts}"
-mkdir -m 700 -p -- "$TPROXY_TEST_ARTIFACTS"
 python3 -c '
 import os
 from pathlib import Path
@@ -24,14 +23,27 @@ def reject(directory):
     print(f"Unsafe scratch directory {directory}; set TPROXY_TEST_ARTIFACTS to a private directory", file=sys.stderr)
     sys.exit(2)
 
-# Check the parents before changing permissions on an existing directory.
-for parent in (*path.parents, *path.resolve().parents):
+if ".." in path.parts or path == Path("/"):
+    reject(path)
+# Validate the part that exists before creating or changing anything.
+missing, existing = [], path
+while not os.path.lexists(existing):
+    missing.append(existing)
+    existing = existing.parent
+# An existing directory is used as is: never change the mode of a directory this script did not create.
+if existing == path and (path.is_symlink() or not path.is_dir() or path.stat().st_mode & 0o077):
+    reject(path)
+ancestors = [*existing.parents, *existing.resolve().parents] + ([] if existing == path else [existing, existing.resolve()])
+for parent in ancestors:
     if parent.stat().st_mode & 0o022:
         reject(parent)
-if path.is_symlink() or ".." in path.parts or path == Path("/"):
+try:
+    for directory in reversed(missing):
+        os.mkdir(directory, 0o700)
+        os.chmod(directory, 0o700)
+except OSError:
     reject(path)
-os.chmod(path, 0o700)
-if path.stat().st_mode & 0o022:
+if path.is_symlink() or path.stat().st_mode & 0o077:
     reject(path)
 ' "$TPROXY_TEST_ARTIFACTS"
 export TPROXY_TEST_ARTIFACTS
@@ -71,10 +83,10 @@ if result.testsRun != int(expected):
     run_suite core/observe 11
     run_suite platforms/linux/gateway 12
     run_suite compat_tests 27
-    run_suite review_tests 182
+    run_suite review_tests 185
 )
-echo '465 public tests OK'
+echo '468 public tests OK'
 if [ "$parity" = 1 ]; then
     run_suite tests 4 --parity
-    echo '465 + 4 OK'
+    echo '468 + 4 OK'
 fi
