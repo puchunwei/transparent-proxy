@@ -1,0 +1,138 @@
+"""Separate routing policy for v2 Xray devices."""
+import copy
+import hashlib
+import ipaddress
+import itertools
+import json
+import re
+
+from core.config import SELECTOR
+
+LISTS = ("direct", "proxy", "block")
+LIMIT = 2**20
+
+
+def _object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate routing policy key")
+    return result
+
+
+def entry(value):
+    if not isinstance(value, str) or not value.isascii():
+        raise ValueError("Invalid routing rule entry")
+    value = value.lower()
+    if SELECTOR.fullmatch(value) or re.fullmatch(
+            r"keyword:[a-z0-9.-]{1,253}|geosite:[a-z0-9!@_.-]{1,64}|geoip:[a-z0-9!_-]{1,64}", value):
+        return value
+    if re.fullmatch(r"[0-9.]+(?:/[0-9]{1,2})?", value):
+        try:
+            return str(ipaddress.IPv4Network(value, strict=True))
+        except ValueError:
+            pass
+    raise ValueError("Invalid routing rule entry")
+
+
+def parse(data):
+    if len(data) > LIMIT:
+        raise ValueError("Routing policy is too large")
+    try:
+        obj = json.loads(data, object_pairs_hook=_object)
+    except (UnicodeError, json.JSONDecodeError, RecursionError):
+        raise ValueError("Invalid routing policy JSON") from None
+    if (not isinstance(obj, dict) or set(obj) - {"version", "proxy_outbound", *LISTS}
+            or type(obj.get("version")) is not int or obj["version"] != 1):
+        raise ValueError("Invalid routing policy format")
+    if "proxy_outbound" in obj and (not isinstance(obj["proxy_outbound"], str) or not obj["proxy_outbound"]):
+        raise ValueError("Invalid proxy outbound tag")
+    seen = set()
+    for name in LISTS:
+        if name not in obj:
+            continue
+        values = obj[name]
+        if not isinstance(values, list) or len(values) + len(seen) > 4096:
+            raise ValueError("Expected at most 4096 routing rule entries")
+        obj[name] = [entry(v) for v in values]
+        for item in obj[name]:
+            if item in seen:
+                raise ValueError("Duplicate routing rule entry")
+            seen.add(item)
+    return obj
+
+
+def _order(item):
+    kind, _, name = item.partition(":")
+    if kind == "domain":
+        return 1, -name.count("."), name
+    if not name:
+        net = ipaddress.IPv4Network(item)
+        return 4, -net.prefixlen, int(net.network_address)
+    return {"full": 0, "keyword": 2, "geosite": 3, "geoip": 5}[kind], name
+
+
+def _outbound(name, outbounds, rules):
+    if name == "direct":
+        matches = [v for v in outbounds if v.get("tag") == "direct"]
+        if len(matches) != 1 or matches[0].get("protocol") != "freedom":
+            raise ValueError("Rules need one direct freedom outbound")
+        return "direct"
+    if name == "proxy":
+        matches = ([v for v in outbounds if v.get("tag") == rules["proxy_outbound"]]
+                   if "proxy_outbound" in rules else outbounds[:1])
+        if (len(matches) != 1 or not matches[0].get("tag") or
+                matches[0].get("protocol") in (None, "freedom", "blackhole", "dns")):
+            raise ValueError("Rules need an explicit proxy outbound")
+        return matches[0]["tag"]
+    if any(v.get("tag") == "tproxy-rules-block" and v.get("protocol") != "blackhole" for v in outbounds):
+        raise ValueError("Reserved block outbound tag is in use")
+    for row in outbounds:
+        if row.get("protocol") == "blackhole":
+            if not row.get("tag"):
+                raise ValueError("Rules need a tagged block outbound")
+            return row["tag"]
+    outbounds.append({"tag": "tproxy-rules-block", "protocol": "blackhole", "settings": {}})
+    return "tproxy-rules-block"
+
+
+def merge(source, rules):
+    merged = copy.deepcopy(source)
+    items = [(item, name) for name in LISTS for item in rules.get(name, [])]
+    if not items:
+        return merged, []
+    outbounds = merged.get("outbounds")
+    if not isinstance(outbounds, list) or not all(isinstance(v, dict) for v in outbounds):
+        raise ValueError("Rules need source outbounds")
+    tags = {name: _outbound(name, outbounds, rules) for name in LISTS if rules.get(name)}
+    def group(pair):
+        item, name = pair
+        return name, "ip" if ":" not in item or item.startswith("geoip:") else "domain"
+    rows, origins = [], []
+    for (name, field), pairs in itertools.groupby(sorted(items, key=lambda p: _order(p[0])), group):
+        entries = [item for item, _ in pairs]
+        origins.append(dict(index=len(rows), outbound=tags[name], entries=entries, list=name))
+        rows.append({"type": "field", field: entries, "outboundTag": tags[name]})
+    merged.setdefault("routing", {}).setdefault("rules", [])[:0] = rows
+    return merged, origins
+
+
+def check_dns(rules, device):
+    if device.get("dns", {}).get("mode") in ("fake", "split"):
+        if any(v.startswith(("keyword:", "geosite:")) for v in rules.get("direct", [])):
+            raise ValueError("With DNS split or fake mode, direct rules accept only full:, domain:, IPv4 and geoip: entries")
+
+
+def with_policy(source, data, device):
+    if data is None:
+        return source, []
+    rules = parse(data)
+    check_dns(rules, device)
+    return merge(source, rules)
+
+
+def effective_digest(source_bytes, rules_bytes):
+    source_hash = hashlib.sha256(source_bytes).hexdigest()
+    if rules_bytes is None:
+        return source_hash
+    rules_hash = hashlib.sha256(rules_bytes).hexdigest()
+    return hashlib.sha256(b"tproxy-effective-source-v1\0" + source_hash.encode() + b"\0" + rules_hash.encode()).hexdigest()

@@ -35,19 +35,31 @@ def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-def render(device, source_path=None):
+def render(device, source_path=None, rules_path=None):
     from platforms.linux import controller, render_nft
     version = device.get("schema_version", 1)
     if type(version) is not int or version not in (1, 2):
         raise ValueError("Unsupported device version")
     if version == 2:
         device = validate_v2(device)
+    if rules_path is not None and (version != 2 or device["backend"] != "xray"):
+        raise ValueError("Routing rules apply to the xray backend")
     if version == 2 and device["backend"] == "direct":
         if source_path is not None:
             raise ValueError("Direct backend generates its source")
         source = direct_source()
     else:
         source = json.loads(Path(source_path or device["source_config"]).read_bytes())
+    if version == 2 and (rules_path is not None or "rules_file" in device):
+        from core import rules
+        try:
+            with Path(rules_path or device["rules_file"]).open("rb") as stream:
+                data = stream.read(rules.LIMIT + 1)
+        except FileNotFoundError:
+            if rules_path is not None:
+                raise ValueError("Specified rules file is missing") from None
+            data = None
+        source, _ = rules.with_policy(source, data, device)
     backend = controller.render_config(source, device)
     nft = render_nft.render(device)
     if version == 2:
@@ -102,6 +114,7 @@ def parser():
                                  help="Register a prepared v2 device instead of the minimal one")
         elif name == "render":
             command.add_argument("--source", type=Path)
+            command.add_argument("--rules", type=Path)
             command.add_argument("--format", choices=("both", "backend", "nft"), default="both")
             command.add_argument("--diff", type=Path, metavar="RENDERED_FILE")
         elif name == "maintenance":
@@ -181,7 +194,7 @@ def main(argv=None):
                     stream.write(content)
             info = {"created": str(path)}
         elif args.action == "render":
-            data = render(json.loads(path.read_bytes()), args.source)
+            data = render(json.loads(path.read_bytes()), args.source, args.rules)
             content = (data["nft"] if args.format == "nft" else
                        canonical(data["backend"] if args.format == "backend" else data))
             if args.diff is None:

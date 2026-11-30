@@ -25,6 +25,7 @@ GATE_SETTINGS = "etc/transparent-proxy/settings.json"
 GATE_DEFAULT = {"host_lock": {"proxy_ips": [], "proxy_port": 0}}
 PRODUCT = "transparent-proxy"
 MODULES = (
+    "core/rules.py",
     "cli.py", "core/__init__.py", "core/config.py", "core/audit.py", "core/dns.py", "core/lifecycle.py", "core/migrate.py", "core/policy.py", "core/state.py",
     "core/supervise.py", "core/sidecars.py", "core/worker.py", "core/installation.py", "platforms/__init__.py",
     "core/observe/events.py", "core/observe/service.py",

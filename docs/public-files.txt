@@ -26,6 +26,7 @@ core/observe/test_events.py
 core/observe/test_service.py
 core/policy.py
 core/release.py
+core/rules.py
 core/sidecars.py
 core/state.py
 core/supervise.py
@@ -95,6 +96,7 @@ review_tests/test_lifecycle.py
 review_tests/test_migrate.py
 review_tests/test_public_tree.py
 review_tests/test_release.py
+review_tests/test_rules.py
 review_tests/test_sidecars.py
 review_tests/test_upgrade.py
 review_tests/test_v2.py

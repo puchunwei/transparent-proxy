@@ -197,7 +197,7 @@ def resolver_list(values):
 
 def validate_v2(device):
     fields(device, {"schema_version", "backend", "source_config", "capture", "dns", "gateway", "checks", "expect",
-                    "exclusions", "listeners", "audit", "policy_update_file", "logging"},
+                    "exclusions", "listeners", "audit", "policy_update_file", "rules_file", "logging"},
            {"schema_version", "backend"})
     if type(device["schema_version"]) is not int or device["schema_version"] != 2:
         raise ValueError("Unsupported device schema version")
@@ -307,6 +307,16 @@ def validate_v2(device):
         if urlsplit(url).scheme != "https":
             raise ValueError("The audit trace URL must use HTTPS")
         normalized["audit"] = {"expected_exit_ip": str(exit_ip), "trace_url": url}
+    if "rules_file" in device:
+        if device["backend"] != "xray":
+            raise ValueError("Routing rules apply to the xray backend")
+        if "policy_update_file" not in device:
+            raise ValueError("rules_file requires policy_update_file")
+        path = device["rules_file"]
+        if (not isinstance(path, str) or not path.startswith("/") or "\x00" in path
+                or ".." in PurePosixPath(path).parts or not PurePosixPath(path).name):
+            raise ValueError("The rules file needs an absolute path")
+        normalized["rules_file"] = path
     if "policy_update_file" in device:
         path = device["policy_update_file"]
         if device["backend"] != "xray":
