@@ -12,8 +12,28 @@ if [ "$parity" = 1 ]; then
     : "${TPROXY_PARITY_GOLDEN:?--parity requires TPROXY_PARITY_GOLDEN}"
 fi
 export PYTHONDONTWRITEBYTECODE=1
-: "${TPROXY_TEST_ARTIFACTS:=$PWD/.test-artifacts}"
-mkdir -p -- "$TPROXY_TEST_ARTIFACTS"
+: "${TPROXY_TEST_ARTIFACTS:=${XDG_CACHE_HOME:-$HOME/.cache}/tproxy-test-artifacts}"
+mkdir -m 700 -p -- "$TPROXY_TEST_ARTIFACTS"
+python3 -c '
+import os
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1]).absolute()
+def reject(directory):
+    print(f"Unsafe scratch directory {directory}; set TPROXY_TEST_ARTIFACTS to a private directory", file=sys.stderr)
+    sys.exit(2)
+
+# Check the parents before changing permissions on an existing directory.
+for parent in (*path.parents, *path.resolve().parents):
+    if parent.stat().st_mode & 0o022:
+        reject(parent)
+if path.is_symlink() or ".." in path.parts or path == Path("/"):
+    reject(path)
+os.chmod(path, 0o700)
+if path.stat().st_mode & 0o022:
+    reject(path)
+' "$TPROXY_TEST_ARTIFACTS"
 export TPROXY_TEST_ARTIFACTS
 export TMPDIR="$TPROXY_TEST_ARTIFACTS"
 
