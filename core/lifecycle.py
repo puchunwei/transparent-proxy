@@ -14,7 +14,6 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -66,18 +65,8 @@ def pinned(durable=DURABLE):
 
 
 def write_private(path, value):
-    path = Path(path)
-    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix="." + path.name + "-")
-    try:
-        with os.fdopen(fd, "w") as stream:
-            os.fchmod(stream.fileno(), 0o600)
-            json.dump(value, stream)
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
+    from tproxy.runtime import atomic
+    atomic(path, value)
 
 
 def record_enable(device_bytes, lifecycle=LIFECYCLE, activation=ACTIVATION, durable=DURABLE):

@@ -68,8 +68,8 @@ def write_new(path, data):
 
 def maintenance(path, allowed, seconds):
     """Authorize one bounded switch of the xray source; the record is root-owned and private."""
-    import tempfile
     from core import policy
+    from tproxy.runtime import atomic
     if os.geteuid() != 0 or path != Path("/") / DEFAULT_DEVICE:
         raise ValueError("Maintenance requires root and the installed configuration")
     device = validate_v2(json.loads(path.read_bytes()))
@@ -80,16 +80,7 @@ def maintenance(path, allowed, seconds):
         raise ValueError("Expected a SHA-256 digest")
     record = policy.record(current, allowed, seconds)
     target = Path(device["policy_update_file"])
-    fd, temporary = tempfile.mkstemp(dir=target.parent, prefix=".tproxy-maintenance-")
-    try:
-        with os.fdopen(fd, "w") as stream:
-            os.fchmod(stream.fileno(), 0o600)
-            json.dump(record, stream)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, target)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
+    atomic(target, record)
     return {"transaction": record["transaction"], "deadline": record["deadline"], "source_hashes": record["source_hashes"]}
 
 

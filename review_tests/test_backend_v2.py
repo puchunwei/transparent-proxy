@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import stat
 import tempfile
 import time
 import unittest
@@ -261,6 +262,22 @@ class Worker(unittest.TestCase):
         with patch.object(self.rt, "status", return_value={"transaction": token, "capture_active": True}), self.assertRaises(Error):
             worker.open_backend(self.rt, ledger, record)
         self.assertEqual(self.rt.meta.read_bytes(), old)
+
+    def test_maintenance_publishes_a_private_bounded_record_and_syncs_its_directory(self):
+        target = Path(self.device["policy_update_file"])
+        synced = []
+        fsync = os.fsync
+        def sync(fd):
+            synced.append(stat.S_IFMT(os.fstat(fd).st_mode))
+            fsync(fd)
+        with patch.object(cli, "DEFAULT_DEVICE", self.device_path), patch.object(os, "geteuid", return_value=0), \
+                patch.object(os, "fsync", side_effect=sync):
+            result = cli.maintenance(self.device_path, "b" * 64, 180)
+        self.assertEqual(synced, [stat.S_IFREG, stat.S_IFDIR])
+        self.assertLess(target.stat().st_size, 8192)
+        record = policy.read(target, "b" * 64, owner=os.getuid())
+        self.assertEqual(record["source_hashes"], [hashlib.sha256(self.source.read_bytes()).hexdigest(), "b" * 64])
+        self.assertEqual(record["transaction"], result["transaction"])
 
     def test_source_change_needs_a_valid_maintenance_record(self):
         self.rt.prepare_backend()
