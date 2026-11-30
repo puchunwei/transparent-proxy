@@ -17,6 +17,8 @@
 
 增加这两个字段属于设备变更。按[主机部署流程](deploy-host.md)重新试运行，验证业务连通性后执行 `tproxy commit`、`tproxy enable`。以后编辑规则文件可以使用下面的发布流程。
 
+**启用后不要降级到 v0.4.0 之前的版本。** 旧版本不认识 `rules_file` 字段，会拒绝设备配置，接管无法启动。用 `tproxy upgrade --version` 降级时，新装的旧版本通不过健康检查，升级器会回退到当前版本。需要回到旧版本时，先从设备配置中移除 `rules_file`，重新试运行并启用。
+
 ## 文件格式
 
 `version` 必须是整数 `1`。三个可选列表分别为 `direct`、`proxy` 和 `block`。可选字符串 `proxy_outbound` 指定源配置中的代理出口 tag，缺省使用首个出站。代理出口必须具有代理协议。直连使用 tag 为 `direct` 的 freedom 出站。阻断优先使用已有 blackhole 出站，按需创建 `tproxy-rules-block`。
