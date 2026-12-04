@@ -2,6 +2,7 @@
 import copy
 import json
 import unittest
+from unittest.mock import call, patch
 
 from core.config import minimal_device, validate_v2
 from core.migrate import migrate_v1
@@ -100,7 +101,58 @@ class ResolverEquivalence(unittest.TestCase):
         self.assertIn("dns", compare_dns(legacy, changed, source()))
         changed = copy.deepcopy(migrated)
         changed["dns"]["sources"] = []
-        self.assertEqual(compare_dns(legacy, changed, source()), ["rules"])
+        with patch.object(controller.policy_dns, 'route_source', return_value='192.0.2.77'):
+            self.assertEqual(compare_dns(legacy, changed, source()), ["rules"])
+
+
+class ResolverSources(unittest.TestCase):
+    def assert_rendered_grants(self, device, senders):
+        rules = controller.render_config(source(), device)['routing']['rules']
+        self.assertEqual([rule for rule in rules if rule.get('inboundTag') == ['tproxy-dns']], [
+            {'type': 'field', 'inboundTag': ['tproxy-dns'], 'source': ['127.0.0.1', *senders],
+             'outboundTag': 'tproxy-dns-out'},
+            {'type': 'field', 'inboundTag': ['tproxy-dns'], 'outboundTag': 'tproxy-deny'},
+        ])
+
+    def test_empty_sources_rediscovered_after_rebuild(self):
+        device = resolver_device(sources=[])
+        with patch.object(controller.policy_dns.socket, 'socket') as socket_factory:
+            probe = socket_factory.return_value.__enter__.return_value
+            for address in ('192.0.2.8', '198.51.100.9'):
+                probe.getsockname.return_value = (address, 44000)
+                self.assert_rendered_grants(device, [address])
+            self.assertEqual(probe.connect.call_args_list, [call(('10.23.0.53', 53))] * 2)
+            self.assertEqual(socket_factory.call_args_list,
+                             [call(policy_dns.socket.AF_INET, policy_dns.socket.SOCK_DGRAM)] * 2)
+            probe.send.assert_not_called()
+            probe.sendto.assert_not_called()
+        self.assertEqual(device['dns']['sources'], [])
+
+    def test_pinned_senders_skip_route_lookup(self):
+        senders = ['192.0.2.8', '192.0.2.9']
+        with patch.object(controller.policy_dns, 'route_source') as lookup:
+            self.assert_rendered_grants(resolver_device(sources=senders), senders)
+            lookup.assert_not_called()
+
+    def test_unreachable_or_unusable_route_only_grants_loopback(self):
+        device = resolver_device(sources=[])
+        with patch.object(controller.policy_dns.socket, 'socket') as socket_factory:
+            probe = socket_factory.return_value.__enter__.return_value
+            probe.connect.side_effect = OSError('no route')
+            self.assert_rendered_grants(device, [])
+            probe.connect.side_effect = None
+            for address in ('0.0.0.0', '127.0.0.1', 'invalid'):
+                with self.subTest(address=address):
+                    probe.getsockname.return_value = (address, 44000)
+                    self.assert_rendered_grants(device, [])
+
+    def test_multiple_resolvers_grant_each_reachable_sender_once(self):
+        servers = ['10.23.0.53', '10.23.0.54', '10.23.0.55', '10.23.0.56']
+        device = resolver_device(sources=[], internal_resolvers=servers, lease_resolvers=servers)
+        with patch.object(controller.policy_dns, 'route_source',
+                          side_effect=['192.0.2.5', None, '192.0.2.5', '192.0.2.8']) as lookup:
+            self.assert_rendered_grants(device, ['192.0.2.5', '192.0.2.8'])
+            self.assertEqual(lookup.call_args_list, [call(server) for server in servers])
 
 
 class ResolverSchema(unittest.TestCase):

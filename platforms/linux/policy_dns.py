@@ -1,6 +1,9 @@
 """Derive host DNS from the authoritative business policy.
 
-This is a pure renderer. It does not read resolver files or change OS DNS.
+This renderer does not read resolver files or change OS DNS. Its one reading of
+live state is route_source(), used only when a device leaves dns.sources empty
+to ask for the address a pod rebuild keeps changing; a device that pins its
+senders renders as a pure function of its files.
 Xray 26.3 DNS handles A/AAAA by name; other RR types are deliberately forwarded
 to the fixed internal resolver to retain corporate TXT/SRV/HTTPS compatibility.
 """
@@ -8,6 +11,7 @@ import copy
 import ipaddress
 import os
 import re
+import socket
 
 PREFIX = 'policy-dns'
 QUERY_TAG = 'policy-dns-query'
@@ -478,6 +482,53 @@ def apply_managed(runtime, selectors, config, managed, settings, proxy_tag):
 
 
 V2_DNS_IN, V2_DNS_OUT, V2_QUERY, V2_DENY = 'tproxy-dns', 'tproxy-dns-out', 'tproxy-dns-query', 'tproxy-deny'
+
+
+def route_source(address, port=53):
+    """The local address the kernel would use to reach this resolver, or None.
+
+    The system resolver's queries arrive at the core carrying the workstation's
+    own address, so that address has to appear in the v2 resolver grant. A pod
+    rebuild hands out a new one, which silently strands system DNS: loopback
+    probes keep passing because 127.0.0.1 is granted unconditionally, while
+    every query from a terminal is denied. Deriving it each time the config is
+    rendered keeps the grant correct with no operator edit after a rebuild.
+
+    Connecting a datagram socket only asks the kernel for a route; no packet is
+    sent. On failure the caller keeps the configured list, so a transient
+    lookup error degrades to the previous behaviour instead of blocking boot.
+    """
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect((address, port))
+            local = probe.getsockname()[0]
+    except OSError:
+        return None
+    try:
+        parsed = ipaddress.IPv4Address(local)
+    except ipaddress.AddressValueError:
+        return None
+    # A grant is only meaningful for a real interface address.
+    return None if parsed.is_loopback or parsed.is_unspecified else str(parsed)
+
+
+def resolver_grants(dns):
+    """Addresses allowed to use the core's resolver: loopback plus the senders.
+
+    An explicit dns.sources is honoured verbatim, so a site that pins its
+    senders keeps a render that depends on nothing but its files. Leaving it
+    empty asks for the live address instead, which is what survives a rebuild.
+    """
+    if dns['sources']:
+        return ['127.0.0.1'] + list(dns['sources'])
+    grants = ['127.0.0.1']
+    for resolver in dns['internal_resolvers']:
+        # Port 53 is where resolver traffic actually goes; the route, and so the
+        # source address, is chosen by destination.
+        local = route_source(resolver)
+        if local and local not in grants:
+            grants.append(local)
+    return grants
 V2_RESERVED = {V2_DNS_IN, V2_DNS_OUT, V2_QUERY, V2_DENY, 'tproxy-divert'}
 
 
@@ -545,7 +596,7 @@ def apply_v2_resolver(runtime, device, proxy_tag):
                      'rules': [{'qType': '1,28', 'action': 'hijack'}, {'action': 'direct'}]},
         'streamSettings': {'sockopt': {'mark': int(capture['tproxy_mark'], 16)}}})
     rules = [
-        {'type': 'field', 'inboundTag': [V2_DNS_IN], 'source': ['127.0.0.1'] + dns['sources'], 'outboundTag': V2_DNS_OUT},
+        {'type': 'field', 'inboundTag': [V2_DNS_IN], 'source': resolver_grants(dns), 'outboundTag': V2_DNS_OUT},
         {'type': 'field', 'inboundTag': [V2_DNS_IN], 'outboundTag': V2_DENY},
         {'type': 'field', 'inboundTag': [V2_QUERY], 'ip': internal, 'port': '53', 'outboundTag': 'direct'},
         {'type': 'field', 'inboundTag': [V2_QUERY], 'ip': [public], 'port': 443, 'outboundTag': proxy_tag},

@@ -17,7 +17,7 @@
 | `dns.fallback` | 核心的 DNS 租约到期时，`drop`（默认）丢弃匹配授权条件的 DNS 查询，`direct` 将这些查询发送到原解析器 |
 | `dns.public_resolver` | DoH 解析器的公网 IPv4 地址，核心经第一个出站访问 `https://ADDRESS/dns-query`。仅用于 `split`、`fake` |
 | `dns.local_domains`、`dns.bootstrap_domains` | 交给内部解析器的 `domain:` 或 `full:` 匹配项。`local_domains` 至少需要一项。仅用于 `split`、`fake` |
-| `dns.sources` | 除 `127.0.0.1` 之外，最多允许八个本机源地址查询核心。需包含主机访问内部解析器时使用的源地址，系统查询重定向后会保留该地址。仅用于 `split`、`fake` |
+| `dns.sources` | 仅用于 `split`、`fake`。默认值 `[]` 表示每次渲染时从内核路由取得主机访问各内部解析器的源 IPv4 地址，按地址去重。所有路由查询均失败时只允许回环地址 `127.0.0.1`。填写非空列表可固定最多八个源地址，回环地址始终允许。 |
 | `dns.fake_pool`、`dns.search_suffixes` | 地址池须为 `198.18.0.0/15` 内的 /16 至 /24 网段。最多可指定八个解析器搜索后缀，其他名称拼接这些后缀后的查询仍由内部解析器处理。仅用于 `fake` |
 | `dns.lease_probes`、`dns.health_probes` | 最多八个探针对象，含 `name`、可选的 `transport`（`udp` 或 `tcp`）和 `expect`。`expect` 可取 `fake`（`fake` 模式下应返回一个池内地址）或 IPv4 网段（每个应答地址都须落入此网段）。租约探针决定是否启用 DNS 转发，健康探针只记录结果 |
 | `gateway.destinations` | 1 至 64 个互异的目标，每个对象包含 RFC 1918 IPv4 `address` 和 TCP `port`。端口 53 留给 DNS |

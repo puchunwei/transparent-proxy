@@ -93,6 +93,7 @@ review_tests/test_backend_v2.py
 review_tests/test_cli.py
 review_tests/test_dns_runtime.py
 review_tests/test_dns_v2.py
+review_tests/test_install_identity.py
 review_tests/test_install_manifest.py
 review_tests/test_lifecycle.py
 review_tests/test_migrate.py

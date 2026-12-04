@@ -155,9 +155,36 @@ def _record(data, mode):
     return {"sha256": hashlib.sha256(data).hexdigest(), "mode": mode}
 
 
+SYSTEM_ROOT = Path("/")
+
+
 def _identity(root):
     info = root.stat()
     return {"uid": os.geteuid(), "device": info.st_dev, "inode": info.st_ino}
+
+
+def _identity_state(stored, root):
+    current = _identity(root)
+    if stored == current:
+        return "current"
+    if root != SYSTEM_ROOT or not isinstance(stored, dict):
+        return None
+    hostname = os.uname().nodename
+    remounted = (stored.keys() == current.keys() and type(stored["device"]) is int
+                 and stored["device"] >= 0 and stored["uid"] == current["uid"]
+                 and stored["inode"] == current["inode"])
+    if not remounted and stored != {"uid": current["uid"], "hostname": hostname}:
+        return None
+    # Bind root recovery to a previously pinned configuration for this platform hostname.
+    try:
+        device, device_mode = _regular(_path(root, CONFIG), owned=True)
+        durable, pin_mode = _regular(_path(root, "etc/transparent-proxy/durable.json"), owned=True)
+        if (device_mode == pin_mode == 0o600 and json.loads(device)["expect"]["hostname"] == hostname
+                and json.loads(durable) == {"version": 1, "device_sha256": hashlib.sha256(device).hexdigest()}):
+            return "stale"
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
+    return None
 
 
 def _release_names(files):
@@ -172,10 +199,12 @@ def _load(root, release=False):
     if path.is_symlink():
         raise InstallationError("Manifest is a symlink")
     raw, mode = _regular(path, owned=True)
+    state = None
     try:
         m = json.loads(raw)
+        state = _identity_state(m.get("identity"), root)
         valid = (mode == 0o600 and set(m) - {"directories"} == {"schema", "product", "identity", "files", "config"} and
-                 m["schema"] == 1 and m["product"] == PRODUCT and m["identity"] == _identity(root) and
+                 m["schema"] == 1 and m["product"] == PRODUCT and state is not None and
                  isinstance(m["files"], dict) and (set(m["files"]) in (set(), set(FILES) | {LINK}) or
                                                    release and _release_names(m["files"])) and
                  isinstance(m["config"], dict) and not set(m["config"]) - {CONFIG, GATE_SETTINGS})
@@ -190,10 +219,24 @@ def _load(root, release=False):
             len(set(directories)) != len(directories) or
             directories != sorted(directories, key=lambda name: -name.count("/"))):
         raise InstallationError("Invalid directory inventory")
+    if state == "stale":
+        if not m["files"] or not _release_names(m["files"]):
+            raise InstallationError("Complete installed release required for identity recovery")
+        # replace_release may tolerate a partial transaction only after ownership is established.
+        _check_library(root, m["files"])
+        _verify(root, m["files"])
+        m["identity"] = _identity(root)
+        m["identity_state"] = state
     return m
 
 
+MANIFEST_KEYS = ("schema", "product", "identity", "files", "config", "directories")
+
+
 def _save(root, m):
+    # _load annotates the manifest it returns; never let a derived key reach the
+    # file, or the next load would reject its own manifest as foreign.
+    m = {k: v for k, v in m.items() if k in MANIFEST_KEYS}
     path = root / MANIFEST
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tproxy-manifest-")
     try:
@@ -228,6 +271,8 @@ def verify_install(prefix="/"):
             raise InstallationError("Installed runtime required")
         _check_library(root, manifest["files"])
         _verify(root, manifest["files"])
+        if manifest.pop("identity_state", None) == "stale":
+            _save(root, manifest)
         return True
 
 
@@ -379,7 +424,7 @@ def replace_release(prefix, sources, modes, adopt=None):
         for name in stale:
             with contextlib.suppress(OSError):
                 (root / name).rmdir()
-        manifest = {**m, "files": records,
+        manifest = {**m, "identity": _identity(root), "files": records,
                     "directories": [name for name in m.get("directories", []) if name in allowed]}
         _record_directories(root, manifest, created)
         if manifest != m:
